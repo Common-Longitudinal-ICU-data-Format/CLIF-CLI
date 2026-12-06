@@ -1,0 +1,1 @@
+{ "name": "clif-removed", "version": "0.0.0", "private": true, "main": "index.js", "description": "Stands in for cloud SDKs CLIF CLI does not ship." }

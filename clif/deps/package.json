@@ -1,0 +1,14 @@
+{
+  "private": true,
+  "description": "Pi, pinned, with cloud provider SDKs replaced by a stub. Install with: npm ci",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0"
+  },
+  "overrides": {
+    "@anthropic-ai/sdk": "file:./removed",
+    "@aws-sdk/client-bedrock-runtime": "file:./removed",
+    "@aws-sdk/credential-provider-node": "file:./removed",
+    "@google/genai": "file:./removed",
+    "@smithy/node-http-handler": "file:./removed"
+  }
+}

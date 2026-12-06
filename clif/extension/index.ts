@@ -1,0 +1,379 @@
+// CLIF CLI: runs MedGemma 2 on a local server and makes it Pi's only model.
+// PHI never leaves the machine: one provider, guarded against model switches.
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, totalmem } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth } from "@earendil-works/pi-tui";
+import type { PetView } from "./pet.ts";
+
+const PROVIDER = "clif-local";
+const HOME = process.env.CLIF_HOME ?? join(homedir(), ".clif");
+const CONFIG = join(HOME, "config.json");
+const VENV_BIN = join(HOME, "venv", "bin");
+const RAM_GB = Math.round(totalmem() / 2 ** 30);
+const IS_MAC = process.platform === "darwin" && process.arch === "arm64";
+const PI_VERSION = JSON.parse(
+	readFileSync(join(HOME, "lib", "node_modules", "@earendil-works", "pi-coding-agent", "package.json"), "utf8"),
+).version;
+const RED = "\x1b[38;2;193;18;31m"; // CLIF brand red, as in pet.ts
+const BOLD = "\x1b[1m";
+
+// Big "CLIF CLI" banner (ANSI Shadow letters): CLIF in red, CLI in white, outlines dimmer.
+const GLYPHS: Record<string, string[]> = {
+	C: [" ██████╗", "██╔════╝", "██║     ", "██║     ", "╚██████╗", " ╚═════╝"],
+	L: ["██╗     ", "██║     ", "██║     ", "██║     ", "███████╗", "╚══════╝"],
+	I: ["██╗", "██║", "██║", "██║", "██║", "╚═╝"],
+	F: ["███████╗", "██╔════╝", "█████╗  ", "██╔══╝  ", "██║     ", "╚═╝     "],
+	" ": ["  ", "  ", "  ", "  ", "  ", "  "],
+};
+const banner = (word: string, solid: string, edge: string) =>
+	GLYPHS.C!.map((_, y) =>
+		[...word].map((ch) => GLYPHS[ch]![y]!.replace(/█+/g, (m) => `${solid}${m}`).replace(/[╗╔╝╚═║]+/g, (m) => `${edge}${m}`)).join(""),
+	);
+const BIG_TITLE = banner("CLIF", RED, "\x1b[38;2;110;10;18m").map(
+	(l, y) => `${l}${banner(" CLI", "\x1b[38;2;245;245;245m", "\x1b[38;2;120;120;120m")[y]}\x1b[0m`,
+);
+const BIG_W = 48;
+
+type Preset = {
+	id: string;
+	label: string;
+	expect: string; // shown to the user in /llm-run-config
+	minRamGb: number;
+	pull: string; // `clif pull ...` args
+	model: string;
+	port: number;
+	cmd: () => string[];
+	ready: () => boolean;
+	litert?: boolean;
+};
+
+const mlxDir = (size: string) => join(HOME, "models", `mlx-medgemma-2-${size}-4bit`);
+// mlx_lm turns thinking on for any model with think tokens unless told otherwise; MedGemma then
+// deliberates at length and fumbles the "<channel|>" close (repeated answers). Off = the no-think prefill applies.
+const NO_THINK = ["--chat-template-args", JSON.stringify({ enable_thinking: false })];
+
+// Frozen Mac configs. Numbers measured on a MacBook Air M4 16 GB, AC power (bench/RESULTS.md).
+const MAC_PRESETS: Preset[] = [
+	{
+		id: "mlx-e4b",
+		label: "MedGemma 2 E4B · MLX (fastest)",
+		expect: "~33 tok/s output, ~550 tok/s input, ~2 s per tool step, ~5 GB RAM",
+		minRamGb: 16,
+		pull: "e4b mlx",
+		model: "default_model",
+		port: 18080,
+		cmd: () => [join(VENV_BIN, "mlx_lm.server"), "--model", mlxDir("e4b"), "--host", "127.0.0.1", "--port", "18080", ...NO_THINK],
+		ready: () => existsSync(join(mlxDir("e4b"), "config.json")),
+	},
+	{
+		id: "litert-e4b",
+		label: "MedGemma 2 E4B · LiteRT-LM GPU (lightest)",
+		expect:
+			"~25 tok/s output, ~540 tok/s input, ~0.5 GB RAM; GPU ignores sampling (greedy), can repeat itself in long agent runs",
+		minRamGb: 8,
+		pull: "e4b litert",
+		model: "clif-medgemma2-e4b,gpu",
+		port: 19379,
+		cmd: () => [join(VENV_BIN, "litert-lm"), "serve", "--host", "127.0.0.1", "--port", "19379"],
+		ready: () => existsSync(join(homedir(), ".litert-lm", "models", "clif-medgemma2-e4b")),
+		litert: true,
+	},
+	{
+		id: "mlx-26b",
+		label: "MedGemma 2 26B-A4B · MLX (most capable)",
+		expect: "larger MoE model, ~15 GB RAM in 4-bit; needs 24 GB+ (not benchmarked yet)",
+		minRamGb: 24,
+		pull: "26b mlx",
+		model: "default_model",
+		port: 18081,
+		cmd: () => [join(VENV_BIN, "mlx_lm.server"), "--model", mlxDir("26b"), "--host", "127.0.0.1", "--port", "18081", ...NO_THINK],
+		ready: () => existsSync(join(mlxDir("26b"), "config.json")),
+	},
+];
+
+type Thinking = { chat_template_kwargs?: { enable_thinking?: boolean } };
+type Config = { preset?: string; custom?: { baseUrl: string; model: string } };
+
+const loadConfig = (): Config => (existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, "utf8")) : {});
+const saveConfig = (c: Config) => {
+	mkdirSync(HOME, { recursive: true });
+	writeFileSync(CONFIG, JSON.stringify(c, null, 2));
+};
+
+const isLoopback = (url: string) => ["localhost", "127.0.0.1", "[::1]", "::1"].includes(new URL(url).hostname);
+
+let server: ChildProcess | undefined;
+const stopServer = () => {
+	server?.kill();
+	server = undefined;
+};
+process.on("exit", stopServer);
+
+async function up(baseUrl: string): Promise<boolean> {
+	try {
+		return (await fetch(`${baseUrl}/models`, { signal: AbortSignal.timeout(1000) })).ok;
+	} catch {
+		return false;
+	}
+}
+
+async function startServer(p: Preset, ctx: ExtensionContext): Promise<string> {
+	const baseUrl = `http://127.0.0.1:${p.port}/v1`;
+	if (await up(baseUrl)) return baseUrl; // already running (e.g. another clif window)
+	mkdirSync(join(HOME, "logs"), { recursive: true });
+	const log = openSync(join(HOME, "logs", `${p.id}.log`), "a");
+	const [bin, ...args] = p.cmd();
+	server = spawn(bin, args, { stdio: ["ignore", log, log], env: { ...process.env, HF_HUB_OFFLINE: "1" } });
+	ctx.ui.setStatus("clif", `starting ${p.label}…`);
+	for (let i = 0; i < 180; i++) {
+		if (server.exitCode !== null) break;
+		if (await up(baseUrl)) return baseUrl;
+		await new Promise((r) => setTimeout(r, 1000));
+	}
+	stopServer();
+	throw new Error(`Local model server failed to start; see ${join(HOME, "logs", `${p.id}.log`)}`);
+}
+
+type Resolved = { preset?: Preset; baseUrl: string; model: string; label: string; litert: boolean };
+
+function resolve(cfg: Config): Resolved | undefined {
+	const preset = IS_MAC ? MAC_PRESETS.find((p) => p.id === cfg.preset) : undefined;
+	if (preset)
+		return {
+			preset,
+			baseUrl: `http://127.0.0.1:${preset.port}/v1`,
+			model: preset.model,
+			label: preset.label,
+			litert: !!preset.litert,
+		};
+	if (cfg.custom) return { ...cfg.custom, label: `${cfg.custom.model} @ ${cfg.custom.baseUrl}`, litert: false };
+}
+
+function initialConfig(): Config {
+	const cfg = loadConfig();
+	if (!cfg.preset && !cfg.custom && IS_MAC) {
+		// First run: default to the fastest downloaded config.
+		cfg.preset = MAC_PRESETS.find((p) => RAM_GB >= p.minRamGb && p.ready())?.id;
+	}
+	return cfg;
+}
+
+export default function (pi: ExtensionAPI) {
+	let active: Resolved | undefined;
+	let petRender: (() => PetView | undefined) | undefined; // set by pet.ts over the event bus
+	pi.events.on("clif:pet", (r) => {
+		petRender = r as typeof petRender;
+	});
+
+	const register = (r: Resolved) =>
+		pi.registerProvider(PROVIDER, {
+			name: "CLIF local",
+			baseUrl: r.baseUrl,
+			apiKey: "local",
+			api: "openai-completions",
+			models: [
+				{
+					id: r.model,
+					name: r.label,
+					// Thinking is on/off only: shift+tab or /thinking toggles it; Pi sends chat_template_kwargs.enable_thinking.
+					reasoning: true,
+					thinkingLevelMap: { minimal: null, low: null, medium: null },
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 32768,
+					maxTokens: 4096,
+					compat: {
+						maxTokensField: "max_completion_tokens",
+						supportsStore: false,
+						supportsDeveloperRole: false,
+						supportsReasoningEffort: false,
+						thinkingFormat: "chat-template",
+						chatTemplateKwargs: { enable_thinking: { $var: "thinking.enabled" } },
+					},
+				},
+			],
+		});
+
+	// Start the server (if managed) and select the model.
+	async function activate(r: Resolved, ctx: ExtensionContext) {
+		stopServer();
+		if (r.preset) {
+			if (!r.preset.ready()) throw new Error(`Model not downloaded. Quit and run: clif pull ${r.preset.pull}`);
+			await startServer(r.preset, ctx);
+		}
+		register(r);
+		active = r;
+		const m = ctx.modelRegistry.find(PROVIDER, r.model);
+		if (!m) throw new Error("Failed to register local model");
+		// setModel resets thinking to the saved default; keep the user's toggle (and --thinking) across switches.
+		const thinking = pi.getThinkingLevel();
+		await pi.setModel(m);
+		pi.setThinkingLevel(thinking);
+		ctx.ui.setStatus("clif", `🔒 local · ${r.label}`);
+	}
+
+	// Register at load so Pi sees the model before startup; the server starts in session_start.
+	const boot = resolve(initialConfig());
+	if (boot) register(boot);
+
+	async function chooseRunConfig(ctx: ExtensionContext) {
+		const cfg = loadConfig();
+		const options: { text: string; apply: () => Promise<Config | undefined> }[] = [];
+		if (IS_MAC) {
+			for (const p of MAC_PRESETS) {
+				const blocked =
+					RAM_GB < p.minRamGb
+						? ` [needs ${p.minRamGb} GB RAM, this Mac has ${RAM_GB}]`
+						: p.ready()
+							? ""
+							: ` [not downloaded: clif pull ${p.pull}]`;
+				const current = cfg.preset === p.id ? " ✓" : "";
+				options.push({
+					text: `${p.label}${current} — ${p.expect}${blocked}`,
+					apply: async () => (blocked ? (ctx.ui.notify(blocked.trim(), "warning"), undefined) : { preset: p.id }),
+				});
+			}
+		}
+		options.push({
+			text: `Custom OpenAI-compatible server${cfg.custom ? ` ✓ (${cfg.custom.baseUrl})` : ""} — vLLM, SGLang, llama.cpp, LiteRT-LM, Ollama…`,
+			apply: async () => {
+				const baseUrl = (await ctx.ui.input("Base URL", cfg.custom?.baseUrl ?? "http://127.0.0.1:8000/v1"))?.trim();
+				if (!baseUrl) return undefined;
+				if (!isLoopback(baseUrl)) {
+					const ok = await ctx.ui.confirm(
+						"Endpoint is not on this machine",
+						`${baseUrl} is remote. Patient data will be sent there. Only continue if it is inside your covered (HIPAA) environment.`,
+					);
+					if (!ok) return undefined;
+				}
+				const model = (await ctx.ui.input("Model id", cfg.custom?.model ?? ""))?.trim();
+				return model ? { custom: { baseUrl: baseUrl.replace(/\/$/, ""), model } } : undefined;
+			},
+		});
+		const picked = await ctx.ui.select(
+			`LLM run config (${IS_MAC ? "macOS" : process.platform}, ${RAM_GB} GB RAM)`,
+			options.map((o) => o.text),
+		);
+		const next = await options.find((o) => o.text === picked)?.apply();
+		if (!next) return;
+		saveConfig(next);
+		await activate(resolve(next)!, ctx);
+		ctx.ui.notify(`Run config saved: ${picked?.split(" — ")[0]}`, "info");
+	}
+
+	pi.registerCommand("llm-run-config", {
+		description: "Choose how MedGemma runs locally (MLX / LiteRT-LM / custom server)",
+		handler: async (_args, ctx) => {
+			try {
+				await chooseRunConfig(ctx);
+			} catch (e) {
+				ctx.ui.notify(String((e as Error).message ?? e), "error");
+			}
+		},
+	});
+
+	pi.on("session_start", async (event, ctx) => {
+		if (event.reason !== "startup") return;
+		ctx.ui.setHeader((tui, theme) => {
+			const timer = setInterval(() => petRender && tui.requestRender(), 500); // animates the dog
+			return {
+				render: (width: number) => {
+					const tagline = theme.fg("dim", `local MedGemma for CLIF ICU data · powered by Pi v${PI_VERSION}`);
+					const hints = theme.fg("dim", "esc interrupt · ctrl+c clear · ctrl+d exit · / commands · ! bash · /llm-run-config");
+					const pet = width >= 60 ? petRender?.() : undefined;
+					const dogW = pet ? 34 : 0;
+					const big = width - dogW >= BIG_W;
+					const block = [
+						...(big ? BIG_TITLE : [`${RED}${BOLD}CLIF CLI\x1b[0m ${theme.fg("dim", "·")} ${tagline}`]),
+						...(big ? [tagline] : []),
+						hints,
+						...(pet ? ["", pet.status] : []),
+					];
+					if (!pet) return block.map((l) => truncateToWidth(l, width));
+					// Dog on the left, title block vertically centered beside it.
+					const top = Math.max(0, Math.floor((pet.dog.length - block.length) / 2));
+					return pet.dog.map((row, i) => truncateToWidth(`${row}  ${block[i - top] ?? ""}`, width));
+				},
+				invalidate() {},
+				dispose: () => clearInterval(timer),
+			};
+		});
+		try {
+			if (!boot) throw new Error("No run config selected");
+			await activate(boot, ctx);
+		} catch (e) {
+			ctx.ui.notify(`${(e as Error).message}. Use /llm-run-config.`, "warning");
+		}
+	});
+
+	pi.on("session_shutdown", (event) => {
+		if (event.reason === "quit") stopServer();
+	});
+
+	// Guard: nothing but the local provider may ever be selected.
+	pi.on("model_select", async (event, ctx) => {
+		if (event.model.provider === PROVIDER) return;
+		ctx.ui.notify("CLIF CLI only runs local models (PHI). Use /llm-run-config.", "error");
+		const m = active && ctx.modelRegistry.find(PROVIDER, active.model);
+		if (m) await pi.setModel(m);
+	});
+
+	// With the no-think prefill, MedGemma (E4B especially) still writes a visible rationale, closes it with
+	// "<channel|>", answers, then often re-closes and re-answers forever instead of emitting <turn|>
+	// ("rationale<channel|>answer<channel|>rationale<channel|>..." until max tokens). A second "<channel|>"
+	// in the text is that loop: stop the stream there and keep rationale + first answer.
+	let cutLoop = false;
+	pi.on("message_update", (event, ctx) => {
+		const msg = event.message;
+		if (cutLoop || msg.role !== "assistant" || !Array.isArray(msg.content)) return;
+		const text = msg.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+		if (text.split("<channel|>").length > 2) {
+			cutLoop = true;
+			ctx.abort();
+		}
+	});
+
+	// MLX parses a "<channel|>"-closed rationale as reasoning only in thinking mode; otherwise (and on LiteRT)
+	// it arrives as text. Normalize to a thinking block + answer.
+	pi.on("message_end", (event) => {
+		const msg = event.message;
+		if (msg.role !== "assistant" || !Array.isArray(msg.content)) return;
+		const wasCut = cutLoop;
+		cutLoop = false;
+		const content = msg.content.flatMap((c) => {
+			if (c.type !== "text" || !c.text.includes("<channel|>")) return [c];
+			const [thought, text] = c.text.split("<channel|>").map((s) => s.trim());
+			return [
+				...(thought ? [{ type: "thinking" as const, thinking: thought }] : []),
+				...(text ? [{ ...c, text }] : []),
+			];
+		});
+		// The loop cut is ours, not the user's Esc: show it as a normal finished answer.
+		return { message: { ...msg, content, ...(wasCut ? { stopReason: "stop" as const, errorMessage: undefined } : {}) } };
+	});
+
+	// Pi's prompt introduces itself and points at Pi's docs: name CLIF instead, and drop the docs block
+	// (also ~250 fewer tokens per turn for a small local model).
+	pi.on("before_agent_start", (event) => ({
+		systemPrompt: event.systemPrompt
+			.replace("running inside pi, a coding agent harness.", "running inside CLIF CLI, a local-only coding agent for CLIF ICU data.")
+			.replace(/<docs>[\s\S]*?<\/docs>\n*/, ""),
+	}));
+
+	// Both servers decode greedily when no sampler is sent, which makes MedGemma loop
+	// ("The count is 3. I will use that." x N). Send Gemma's recommended sampler.
+	// LiteRT-LM serve ignores chat_template_kwargs and reads thinking from reasoning_effort only.
+	pi.on("before_provider_request", (event) => {
+		if (!active?.preset) return;
+		return {
+			temperature: 1.0,
+			top_p: 0.95,
+			top_k: 64,
+			...(event.payload as object),
+			...(active.litert ? { reasoning_effort: (event.payload as Thinking).chat_template_kwargs?.enable_thinking ? "high" : "none" } : {}),
+		};
+	});
+}

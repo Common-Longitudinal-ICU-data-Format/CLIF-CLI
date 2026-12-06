@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# CLIF CLI launcher: local-only MedGemma 2 coding agent built on Pi.
+set -euo pipefail
+
+case "$(uname -s)" in
+  Darwin | Linux) ;;
+  *) echo "clif: only macOS and Linux are supported." >&2; exit 1 ;;
+esac
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+export CLIF_HOME="${CLIF_HOME:-$HOME/.clif}" CLIF_APP="$ROOT"
+PY="$CLIF_HOME/venv/bin/python"
+
+if [ "${1:-}" = "pull" ]; then
+  shift
+  "$CLIF_HOME/venv/bin/hf" auth whoami >/dev/null 2>&1 || {
+    echo "MedGemma is gated: accept the license on huggingface.co, then paste a read token."
+    "$CLIF_HOME/venv/bin/hf" auth login
+  }
+  exec "$PY" -I "$ROOT/scripts/pull.py" "$@"
+fi
+
+# PHI guard: drop cloud credentials so no remote provider can ever authenticate.
+for v in $(env | sed -n -E 's/^([A-Za-z0-9_]*(API_KEY|_TOKEN|ACCESS_KEY|SECRET[A-Za-z0-9_]*|_CREDENTIALS))=.*/\1/p'); do
+  unset "$v"
+done
+unset AWS_PROFILE AZURE_OPENAI_ENDPOINT GOOGLE_CLOUD_PROJECT 2>/dev/null || true
+export PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 HF_HUB_OFFLINE=1
+
+exec node "$ROOT/cli.mjs" \
+  --agent-dir "$CLIF_HOME/agent" \
+  --offline \
+  --extension "$ROOT/extension/index.ts" \
+  --skill "$ROOT/skills/clif-icu" \
+  --append-system-prompt "$ROOT/SYSTEM.md" \
+  --models 'clif-local/*' \
+  "$@"
