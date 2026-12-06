@@ -1,0 +1,7 @@
+bench/.venv/
+bench/models/
+node_modules/
+.DS_Store
+clif/deps/node_modules/
+pi/
+__pycache__/
