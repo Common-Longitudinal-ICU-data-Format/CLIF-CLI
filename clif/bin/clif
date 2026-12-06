@@ -33,6 +33,8 @@ exec node "$ROOT/cli.mjs" \
   --extension "$ROOT/extension/index.ts" \
   --extension "$ROOT/extension/pet.ts" \
   --extension "$ROOT/extension/nerd.ts" \
+  --extension "$ROOT/extension/run.ts" \
+  --extension "$CLIF_HOME/lib/node_modules/@earendil-works/pi-coding-agent/examples/extensions/question.ts" \
   --skill "$ROOT/skills/clif-icu" \
   --append-system-prompt "$ROOT/SYSTEM.md" \
   --models 'clif-local/*' \
