@@ -1,1 +1,55 @@
-# CLIF-CLI
+# CLIF CLI
+
+A local-only coding agent for ICU data in the [CLIF](https://clif-consortium.github.io/website/) format.
+It runs Google's MedGemma 2 on your own machine, so protected health information (PHI) never leaves it.
+Built on the [Pi](https://pi.dev) agent harness, with the `clif-icu` skill bundled.
+
+## Install (macOS Apple Silicon, Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vaishvikc/CLIF-CLI/main/install.sh | bash
+```
+
+Then download a model. MedGemma is gated: accept the license on Hugging Face for
+[google/medgemma-2-E4B-it](https://huggingface.co/google/medgemma-2-E4B-it) (and the 26B / LiteRT repos if you use them).
+`clif pull` asks for a token on first use.
+
+| Command | Model | Runtime | Notes (MacBook Air M4, 16 GB) |
+|---|---|---|---|
+| `clif pull e4b mlx` | MedGemma 2 E4B | MLX | fastest: ~33 tok/s, ~2 s per tool step, ~5 GB RAM |
+| `clif pull e4b litert` | MedGemma 2 E4B | LiteRT-LM GPU | lightest: ~25 tok/s, ~0.5 GB RAM |
+| `clif pull 26b mlx` | MedGemma 2 26B-A4B | MLX | most capable; needs 24 GB+ RAM |
+
+Linux: start any OpenAI-compatible local server (vLLM, SGLang, llama.cpp, LiteRT-LM) and choose **Custom** in `/llm-run-config`.
+Windows is not supported.
+
+## Use
+
+```bash
+cd my-clif-project
+clif
+```
+
+- `/llm-run-config` switches between the configurations above and shows what each one gives you.
+- **Shift+Tab** (or `/thinking`) turns MedGemma's thinking on or off. It starts off, which is fastest; on is slower but reasons before answering.
+- `/nerd` opens a side panel (right quarter) that traces the agent: thinking, every tool call with result and time, HTTP requests by host, agent network attempts, and the conversation tree. Use `/tree` to jump to another branch; the panel follows it.
+- `/run [notes]` runs the CLIF project you started clif in: clone the project, `cd` into it, run `clif`, then `/run`. It checks the README names CLIF, asks for your CLIF tables folder (parquet or csv, read from the file names), scopes the tables, columns and category values the project uses and checks your tables have them (fast polars scans, counts only), then asks you about each gap with multiple-choice questions, writes the project config, then hands the agent the README's run commands and the scan results: the agent plans the run itself (you approve each command or let it run unattended), and every command is logged to `<project>/clif_run/<ts>/`. Scope and table checks are redone on every run; only the project config (tables folder, site, timezone) is reused. If a step fails, `scripts/diagnose.py` works out the cause from the log, the table checks and the environment, classes it as data/site config (fix it here), code (for the project owner) or environment, offers fixes, and writes `clif_run/<ts>/incident.md` to share with the project owner (review before sharing). A rerun shows the saved tables folder, site and timezone and asks whether to use them. `/run stop` ends the run guardrail. Full workflow: [ideas/run.md](ideas/run.md).
+- `/skill:clif-icu` forces the CLIF skill; the model also loads it on its own for CLIF questions.
+
+## How it stays local
+
+- **No outside requests from Pi.** [`clif/cli.mjs`](clif/cli.mjs) refuses every HTTP request that is not to this machine or to the custom endpoint you confirmed.
+- **`/run` guardrail.** During a run the agent may set up the project's environment (`uv sync`, `renv::restore()`), but commands that reach other hosts (curl, git push, HTTP URLs, …) are blocked, writes stay inside the project folder and reads inside the project, the CLIF tables and CLIF's reference files. It is a check on the agent's tool calls, not an OS boundary: for hard isolation run clif in a network-restricted container.
+- **Pi trimmed to what CLIF needs.** [`clif/cli.mjs`](clif/cli.mjs) runs Pi's library build with `/share`, `/bug`, `/login`, `/logout`, `/model`, `/scoped-models`, `/changelog` and Pi's built-in extensions (llama.cpp, MCP, codemode, tool-search) removed. The Anthropic, Google and AWS SDKs are replaced by a stub that refuses to load ([`clif/deps`](clif/deps), installed with `npm ci` from a committed lockfile).
+- Pi runs with `--offline`, an isolated config dir (`~/.clif/agent`), and cloud API keys stripped from the environment.
+- The only registered model provider is `clif-local`; switching to any other model is reverted.
+- Model servers bind to `127.0.0.1`. A custom endpoint that is not on this machine requires explicit confirmation.
+- Pi has no telemetry: its telemetry package is no-op interfaces, and a monitored run opened only loopback sockets.
+
+Sessions are saved unencrypted in `~/.clif/agent/sessions`; use full-disk encryption.
+
+## Layout
+
+- `clif/` the CLI: launcher (`bin/clif`), entry that trims Pi (`cli.mjs`), pinned dependencies (`deps/`), Pi extensions, model pull script, bundled skill
+- `install.sh` installer
+- `bench/RESULTS.md` runtime benchmarks behind the defaults
