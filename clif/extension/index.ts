@@ -1,7 +1,7 @@
 // CLIF CLI: runs MedGemma 2 on a local server and makes it Pi's only model.
 // PHI never leaves the machine: one provider, guarded against model switches.
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, totalmem } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -95,22 +95,41 @@ const saveConfig = (c: Config) => {
 
 const isLoopback = (url: string) => ["localhost", "127.0.0.1", "[::1]", "::1"].includes(new URL(url).hostname);
 
-// The server runs under a lifeline: a small wrapper that stops it when clif's end of the stdin pipe
-// closes, which happens on any exit, even kill -9 or a crash where no exit handler runs.
-// SIGTERM (a config switch, a normal quit) and SIGHUP (terminal closed) stop it too.
-const LIFELINE = `import signal, subprocess, sys, threading
-p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+// The server is shared by every clif window using it and stops when the last one is gone, however it went
+// (quit, terminal closed, crash, kill -9). Each window drops an empty file named after its pid in
+// ~/.clif/run/<port>/; the lifeline wrapper (detached, so closing the terminal does not take it down)
+// checks those pids every 2 s and stops the server when none is alive. `clif close` SIGTERMs the lifeline.
+// ponytail: liveness is kill(pid, 0), so a reused pid keeps the server up until that process exits.
+const LIFELINE = `import glob, os, signal, subprocess, sys, time
+d = sys.argv[1]
+me = os.path.join(d, f"lifeline.{os.getpid()}")
+open(me, "w").close()
+p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL)
 stop = lambda *_: p.poll() is None and p.terminate()
-signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGHUP, stop)
-threading.Thread(target=lambda: (sys.stdin.read(), stop()), daemon=True).start()
+signal.signal(signal.SIGTERM, stop)
+def alive(f):
+    try: os.kill(int(os.path.basename(f)), 0)
+    except ProcessLookupError: os.remove(f); return False
+    except (PermissionError, ValueError): pass
+    return True
+while p.poll() is None:
+    time.sleep(2)
+    if not [f for f in glob.glob(os.path.join(d, "[0-9]*")) if alive(f)]: stop()
+os.remove(me)
 sys.exit(p.wait())`;
 
-let server: ChildProcess | undefined;
-const stopServer = () => {
-	server?.kill();
-	server = undefined;
+const RUN = join(HOME, "run");
+let joined: string | undefined; // this window's pid file in the run dir of the server it uses
+const joinServer = (port: number) => {
+	leaveServer();
+	mkdirSync(join(RUN, String(port)), { recursive: true });
+	writeFileSync((joined = join(RUN, String(port), String(process.pid))), "");
 };
-process.on("exit", stopServer);
+const leaveServer = () => {
+	if (joined) rmSync(joined, { force: true });
+	joined = undefined;
+};
+process.on("exit", leaveServer);
 
 async function up(baseUrl: string): Promise<boolean> {
 	try {
@@ -122,21 +141,24 @@ async function up(baseUrl: string): Promise<boolean> {
 
 async function startServer(p: Preset, ctx: ExtensionContext): Promise<string> {
 	const baseUrl = `http://127.0.0.1:${p.port}/v1`;
+	joinServer(p.port); // before spawning, so the lifeline never sees zero windows
 	if (await up(baseUrl)) return baseUrl; // already running (e.g. another clif window)
 	mkdirSync(join(HOME, "logs"), { recursive: true });
 	const log = openSync(join(HOME, "logs", `${p.id}.log`), "a");
 	const [bin, ...args] = p.cmd();
-	server = spawn(join(VENV_BIN, "python"), ["-I", "-c", LIFELINE, bin, ...args], {
-		stdio: ["pipe", log, log],
+	const server = spawn(join(VENV_BIN, "python"), ["-I", "-c", LIFELINE, join(RUN, String(p.port)), bin, ...args], {
+		stdio: ["ignore", log, log],
 		env: { ...process.env, HF_HUB_OFFLINE: "1" },
+		detached: true,
 	});
+	server.unref();
 	ctx.ui.setStatus("clif", `starting ${p.label}…`);
 	for (let i = 0; i < 180; i++) {
 		if (server.exitCode !== null) break;
 		if (await up(baseUrl)) return baseUrl;
 		await new Promise((r) => setTimeout(r, 1000));
 	}
-	stopServer();
+	if (await up(baseUrl)) return baseUrl; // lost a start race with another window: theirs is up
 	throw new Error(`Local model server failed to start; see ${join(HOME, "logs", `${p.id}.log`)}`);
 }
 
@@ -202,7 +224,7 @@ export default function (pi: ExtensionAPI) {
 
 	// Start the server (if managed) and select the model.
 	async function activate(r: Resolved, ctx: ExtensionContext) {
-		stopServer();
+		leaveServer(); // a config switch: the old server stops if no other window uses it
 		if (r.preset) {
 			if (!r.preset.ready()) throw new Error(`Model not downloaded. Quit and run: clif pull ${r.preset.pull}`);
 			await startServer(r.preset, ctx);
@@ -370,12 +392,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("exit", {
-		description: "Quit CLIF CLI and stop the local model server",
+		description: "Quit CLIF CLI (the model server stops once no clif window uses it)",
 		handler: async (_args, ctx) => ctx.shutdown(),
-	});
-
-	pi.on("session_shutdown", (event) => {
-		if (event.reason === "quit") stopServer();
 	});
 
 	// Guard: nothing but the local provider may ever be selected.
@@ -408,6 +426,7 @@ export default function (pi: ExtensionAPI) {
 		if (msg.role !== "assistant" || !Array.isArray(msg.content)) return;
 		const wasCut = cutLoop;
 		cutLoop = false;
+		dropped = msg.stopReason === "toolUse" && !msg.content.some((c) => c.type === "toolCall");
 		const content = msg.content.flatMap((c) => {
 			if (c.type !== "text" || !c.text.includes("<channel|>")) return [c];
 			const [thought, text] = c.text.split("<channel|>").map((s) => s.trim());
@@ -421,6 +440,27 @@ export default function (pi: ExtensionAPI) {
 		return { message: { ...msg, content, ...(wasCut ? { stopReason: "stop" as const, errorMessage: undefined } : {}) } };
 	});
 
+	// MLX drops a tool call it cannot parse (server log: "Failed to parse tool call") but still reports
+	// finish_reason tool_calls, so Pi gets a call-less toolUse reply and the run just stops. Ask the model to
+	// redo the call, at most twice per user prompt.
+	let dropped = false;
+	let retries = 0;
+	pi.on("input", () => void (retries = 0));
+	pi.on("agent_end", () => {
+		if (!dropped || retries >= 2) return;
+		dropped = false;
+		retries++;
+		pi.sendMessage(
+			{
+				customType: "clif-retry",
+				display: true,
+				content:
+					"Your last tool call was malformed and did not run. Make the call again with valid arguments. For long file content, write a shorter file or use edit.",
+			},
+			{ triggerTurn: true },
+		);
+	});
+
 	// Pi's prompt introduces itself and points at Pi's docs: name CLIF instead, and drop the docs block
 	// (also ~250 fewer tokens per turn for a small local model).
 	pi.on("before_agent_start", (event) => ({
@@ -431,10 +471,10 @@ export default function (pi: ExtensionAPI) {
 
 	// MLX decodes greedily when no sampler is sent, which makes MedGemma loop
 	// ("The count is 3. I will use that." x N). Send Gemma's recommended sampler.
-	// A server shared with another clif window stops when that window quits (or ours crashed): start one again.
+	// The server is gone (`clif close`, or it crashed): start it again.
 	pi.on("before_provider_request", async (event, ctx) => {
 		if (!active?.preset) return;
-		if ((!server || server.exitCode !== null) && !(await up(active.baseUrl))) await startServer(active.preset, ctx);
+		if (!(await up(active.baseUrl))) await startServer(active.preset, ctx);
 		return {
 			temperature: 1.0,
 			top_p: 0.95,

@@ -20,6 +20,16 @@ if [ "${1:-}" = "pull" ]; then
   exec "$PY" -I "$ROOT/scripts/pull.py" "$@"
 fi
 
+# Stop every model server clif started (each runs under a lifeline that stops it on SIGTERM).
+if [ "${1:-}" = "close" ]; then
+  n=0
+  for f in "$CLIF_HOME"/run/*/lifeline.*; do
+    [ -e "$f" ] && kill "${f##*.}" 2>/dev/null && n=$((n + 1))
+  done
+  echo "clif: stopped $n model server(s). Open clif windows start one again on their next message."
+  exit 0
+fi
+
 # PHI guard: drop cloud credentials so no remote provider can ever authenticate.
 for v in $(env | sed -n -E 's/^([A-Za-z0-9_]*(API_KEY|_TOKEN|ACCESS_KEY|SECRET[A-Za-z0-9_]*|_CREDENTIALS))=.*/\1/p'); do
   unset "$v"
