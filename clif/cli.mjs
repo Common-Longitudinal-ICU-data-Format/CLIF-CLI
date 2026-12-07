@@ -49,16 +49,34 @@ InteractiveMode.prototype.setupEditorSubmitHandler = function () {
 // Built here so HStack/ScrollView are the same pi-tui instance Pi's layout engine uses.
 const { HStack, VStack, ScrollView } = await import(pathToFileURL(join(HOME, "lib", "node_modules", "@earendil-works", "pi-tui", "dist", "index.js")).href);
 let mode, panel;
-// CLIF-red rule between the chat and the panel, full terminal height.
-const divider = { render: () => Array(process.stdout.rows || 50).fill("\x1b[38;2;193;18;31m┃\x1b[0m"), invalidate() {} };
+// Rounded CLIF-red card around a component that fills its space (chat, conversation tree): ╭─ ◆ TITLE ── hint ─╮ │…│ ╰─╯.
+// Only for grow entries: the side columns render full terminal height and the layout clips them.
+const RED = "\x1b[38;2;193;18;31m", B = "\x1b[1m", DIM = "\x1b[2m", R0 = "\x1b[0m";
+const fixed = (component, basis) => ({ component, basis, grow: 0, shrink: 0 });
+const side = (s) => ({ render: () => Array(process.stdout.rows || 50).fill(RED + s + R0), invalidate() {} });
+const frame = (child, title, hint = () => "") =>
+	new VStack([
+		fixed({
+			render: (w) => {
+				let h = hint();
+				if (2 + [...title].length + 4 + [...h].length + 5 > w) h = ""; // narrow: keep the title and the corner
+				const t = ` ◆ ${B}${title}${R0}${RED} `, tail = h ? ` ${DIM}${h}${R0}${RED} ─╮` : "╮";
+				const fill = Math.max(1, w - 2 - [...title].length - 4 - (h ? [...h].length + 4 : 1));
+				return [`${RED}╭─${t}${"─".repeat(fill)}${tail}${R0}`];
+			},
+			invalidate() {},
+		}, 1),
+		{ component: new HStack([fixed(side("│ "), 2), { component: child, basis: 0, grow: 1, minSize: 1 }, fixed(side(" │"), 2)]), basis: 0, grow: 1, minSize: 1 },
+		fixed({ render: (w) => [`${RED}╰${"─".repeat(Math.max(0, w - 2))}╯${R0}`], invalidate() {} }, 1),
+	]);
 const relayout = () => {
 	if (!mode) return true; // not mounted yet: mountInteractiveTui applies it
 	if (!mode.fullscreenLayoutRoot || mode.renderer.mode !== "fullscreen") return false;
-	let root = mode.fullscreenLayoutRoot;
+	let root = frame(mode.fullscreenLayoutRoot, "CLIF");
 	if (panel) {
 		root = new HStack([
 			{ component: root, basis: 0, grow: 1, minSize: 20 },
-			{ component: divider, basis: 1, grow: 0, shrink: 0 },
+			fixed({ render: () => [], invalidate() {} }, 1),
 			{ component: panel, grow: 0, shrink: 0 },
 		]);
 		// pi-tui's grow split is sequential (grow 3:1 gives ~7:1), so size the panel to 1/4 of the terminal directly.
@@ -79,7 +97,7 @@ const mount = InteractiveMode.prototype.mountInteractiveTui;
 InteractiveMode.prototype.mountInteractiveTui = function (tui, components) {
 	mount.call(this, tui, components);
 	mode = this;
-	if (panel && !relayout()) panel = undefined;
+	if (!relayout()) panel = undefined;
 };
 // Pi re-reads hideThinkingBlock from settings on reload/session switch; keep the panel's override.
 const applySettings = InteractiveMode.prototype.applyRuntimeSettings;
@@ -88,13 +106,21 @@ InteractiveMode.prototype.applyRuntimeSettings = function (...args) {
 	if (mode === this && panel) hideThinking();
 	return r;
 };
-/** Show {top, body} in the right panel: top stays put, body scrolls in the rest (null hides it). False when not in fullscreen mode. */
+// Extensions redraw through this (the STATE strip animates while the agent works).
+globalThis.__clifRender = () => mode?.ui?.requestRender();
+/** Show {top, state?, body} in the right panel: top stays put, body scrolls in the rest (null hides it). False when not in fullscreen mode. */
 globalThis.__clifSidePanel = (parts) => {
 	panel = parts
 		? new VStack([
 				{ component: parts.top, grow: 0, shrink: 0 },
+				...(parts.state ? [{ component: parts.state, grow: 0, shrink: 0 }] : []),
 				// contain: wheel over the trace scrolls only the trace, never the chat behind it.
-				{ component: new ScrollView(parts.body, { follow: "end", scrollbar: "auto", overscroll: "contain" }), basis: 0, grow: 1, minSize: 5 },
+				{
+					component: frame(new ScrollView(parts.body, { follow: "end", scrollbar: "auto", overscroll: "contain" }), "CONVERSATION TREE", parts.hint),
+					basis: 0,
+					grow: 1,
+					minSize: 5,
+				},
 			])
 		: undefined;
 	return relayout() || ((panel = undefined), false);
