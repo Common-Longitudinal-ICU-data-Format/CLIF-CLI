@@ -14,7 +14,7 @@ const g = globalThis as unknown as {
 };
 const HOME = process.env.CLIF_HOME ?? join(homedir(), ".clif");
 const CLOSED = join(HOME, "nerd-closed"); // exists = the user closed the panel with /nerd
-const DIM = "\x1b[2m", RED = "\x1b[38;2;193;18;31m", GREEN = "\x1b[32m", YELLOW = "\x1b[33m", WHITE = "\x1b[38;2;200;200;200m", BOLD = "\x1b[1m", R = "\x1b[0m";
+const DIM = "\x1b[2m", RED = "\x1b[38;2;193;18;31m", WHITE = "\x1b[38;2;200;200;200m", BOLD = "\x1b[1m", R = "\x1b[0m";
 // ponytail: keyword match on bash commands the agent wrote; during /run the guardrail (run.ts) blocks them.
 const NET = /\b(curl|wget|https?:\/\/|pip3? install|uv (pip|add)|npm (i|install)|git (clone|push|pull|fetch)|ssh|scp|nc)\b/;
 
@@ -35,11 +35,18 @@ const argFull = (a: Record<string, unknown> = {}): string[] => {
 		return [a.question, ...((a.options as { label?: string }[] | undefined) ?? []).map((o, i) => `${i + 1}. ${o.label ?? JSON.stringify(o)}`)];
 	return JSON.stringify(a, null, 1).replaceAll(homedir(), "~").split("\n");
 };
-// Rounded capsule: ◖ label ◗ on a solid background (half-circle glyphs are 1 column in every font).
-const rgb = (c: number[]) => c.join(";");
-const capsule = (label: string, c: number[]) =>
-	`\x1b[38;2;${rgb(c)}m◖\x1b[48;2;${rgb(c)}m\x1b[38;2;255;255;255m\x1b[1m${label}\x1b[0m\x1b[38;2;${rgb(c)}m◗\x1b[0m`;
-const C = { think: [88, 88, 104], ok: [34, 120, 70], fail: [193, 18, 31], run: [170, 115, 20], done: [60, 90, 140] };
+const fg = (c: number[]) => `\x1b[38;2;${c.join(";")}m`;
+const C = { think: [140, 140, 160], ok: [60, 170, 100], fail: [220, 40, 50], run: [220, 160, 40], done: [90, 130, 200] };
+// Filled/empty cells for a value out of max.
+const bar = (v: number, max: number, n: number, on = "█", off = "░") => {
+	const k = max > 0 ? Math.max(v > 0 ? 1 : 0, Math.round((v / max) * n)) : 0;
+	return on.repeat(k) + DIM + off.repeat(n - k) + R;
+};
+const SPARK = "▁▂▃▄▅▆▇█";
+const spark = (xs: number[]) => {
+	const max = Math.max(...xs);
+	return xs.map((x) => SPARK[Math.min(7, Math.floor((x / max) * 7.999))]).join("");
+};
 const secs = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : ms < 120_000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60_000)}m`);
 
 export function turns(msgs: Msg[]): Turn[] {
@@ -76,12 +83,13 @@ export default function (pi: ExtensionAPI) {
 		return msgs;
 	}
 
-	// Fixed header: title, counters, rule.
+	// Fixed header: a red card with tool usage bars, network, and a sparkline of turn times.
 	function header(width: number): string[] {
 		if (!ctx) return [];
+		const msgs = branchMsgs();
 		const tools = new Map<string, number>();
 		let net = 0;
-		for (const m of branchMsgs())
+		for (const m of msgs)
 			if (m.role === "assistant" && typeof m.content !== "string")
 				for (const b of m.content)
 					if (b.type === "toolCall" && b.name) {
@@ -91,20 +99,37 @@ export default function (pi: ExtensionAPI) {
 		let local = 0;
 		const remote: string[] = [];
 		for (const [h, c] of g.__clifNet ?? []) /^(127\.|localhost|\[::1\])/.test(h) ? (local += c) : remote.push(`${h}×${c}`);
-		const title = `${RED}${BOLD}nerd${R}`;
-		const hint = `${DIM}/nerd hides${R}`;
-		const sep = `${R}${DIM} · `;
-		const stats = [
-			[...tools].map(([n, c]) => `${n}×${c}`).join(" ") || "no tools",
-			`🔒 local×${local}`,
-			...(remote.length ? [`${RED}${remote.join(" ")}${R}${DIM}`] : []),
-			net ? `${RED}net ${net}${R}${DIM}` : "net 0",
-		].join(sep);
-		return [
-			title + " ".repeat(Math.max(1, width - visibleWidth(title) - visibleWidth(hint))) + hint,
-			truncateToWidth(DIM + stats + R, width),
-			RED + "━".repeat(width) + R,
-		];
+
+		const inner = Math.max(4, width - 4);
+		const box = (l: string) => {
+			const t = truncateToWidth(l, inner, "…");
+			return `${RED}│${R} ${t}${" ".repeat(Math.max(0, inner - visibleWidth(t)))} ${RED}│${R}`;
+		};
+		const title = ` ◆ ${BOLD}NERD${R}${RED} `, hint = ` ${DIM}/nerd hides${R}${RED} `;
+		const fill = Math.max(1, width - 3 - visibleWidth(title) - visibleWidth(hint));
+		const lines = [`${RED}╭─${title}${"─".repeat(fill)}${hint}╮${R}`];
+
+		// ponytail: top 4 tools, rest folded into "+N more"
+		const top = [...tools].sort((x, y) => y[1] - x[1]);
+		const max = top[0]?.[1] ?? 0;
+		const nameW = Math.min(8, Math.max(0, ...top.slice(0, 4).map(([n]) => n.length)));
+		for (const [n, c] of top.slice(0, 4)) lines.push(box(`${WHITE}${n.slice(0, nameW).padEnd(nameW)}${R} ${fg(C.ok)}${bar(c, max, 10)} ${BOLD}${c}${R}`));
+		if (top.length > 4) lines.push(box(`${DIM}+${top.length - 4} more${R}`));
+		if (!top.length) lines.push(box(`${DIM}no tools yet${R}`));
+
+		const sep = `${DIM} · ${R}`;
+		lines.push(
+			box(
+				// Warnings first so a narrow panel never truncates them away.
+				(net ? `${RED}${BOLD}⚠ net ${net}${R}${sep}` : "") +
+					(remote.length ? `🌐 ${RED}${BOLD}remote ${remote.join(" ")}${R}` : `🌐 remote 0 ${fg(C.ok)}✓${R}`) +
+					`${sep}🔒 local ${local}`,
+			),
+		);
+		const times = turns(msgs).flatMap((t) => (t.start && t.end && t.end > t.start ? [t.end - t.start] : [])).slice(-12);
+		if (times.length) lines.push(box(`${WHITE}turns${R} ${fg(C.done)}${spark(times)}${R} ${DIM}avg ${secs(times.reduce((x, y) => x + y) / times.length)}${R}`));
+		lines.push(`${RED}╰${"─".repeat(Math.max(0, width - 2))}╯${R}`, "");
+		return lines;
 	}
 
 	// Scrolling body: one bullet per turn; the latest turn is open, older ones fold to a summary line.
@@ -128,38 +153,44 @@ export default function (pi: ExtensionAPI) {
 			const thoughts = t.steps.filter((s) => "thought" in s).length;
 			const calls = t.steps.flatMap((s) => ("tool" in s ? [s.tool] : []));
 			const failed = calls.some((c) => c.id && results.get(c.id) === false);
-			const dot = running ? `${YELLOW}◉${R}` : failed ? `${RED}●${R}` : `${GREEN}●${R}`;
+			const col = fg(running ? C.run : failed ? C.fail : C.ok);
+			const dot = `${col}${running ? "◉" : tOpen ? "●" : "○"}${R}`;
 			const time = t.start && t.end && !running ? `${DIM} ${secs(t.end - t.start)}${R}` : "";
 			const fold = tOpen ? "" : `${DIM}${thoughts ? ` 💭${thoughts}` : ""}${calls.length ? ` ⚙${calls.length}` : ""}${R}`;
 			const tail = fold + time;
-			if (ti) push(`${WHITE}${"─".repeat(width)}${R}`);
-			push(`${dot} ${BOLD}${truncateToWidth(t.prompt, Math.max(8, width - 2 - visibleWidth(tail)), "…")}${R}${tail}`, tkey);
+			if (ti && tOpen) push("");
+			const prompt = truncateToWidth(t.prompt, Math.max(8, width - 4 - visibleWidth(tail)), "…");
+			const pad = " ".repeat(Math.max(1, width - 3 - visibleWidth(prompt) - visibleWidth(tail)));
+			push(` ${dot} ${tOpen ? BOLD : DIM}${prompt}${R}${pad}${tail}`, tkey);
 			if (!tOpen) return;
+			push(` ${col}┃${R}`);
+			// Tool bars are scaled to the slowest tool in this turn.
+			const slowest = Math.max(0, ...calls.map((c) => (c.id && durations.get(c.id)) || 0));
 
-			// One capsule per step; click a thinking or tool row to see all of it.
+			// One row per step; click a thinking or tool row to see all of it.
 			const rows: { l: string; key?: string; detail?: string[] }[] = [];
 			t.steps.forEach((s, si) => {
 				const key = `${tkey}:${si}`;
 				const o = isOpen(key, false);
-				const arrow = o ? "▾" : "▸";
+				const arrow = `${DIM}${o ? "▾" : "▸"}${R}`;
 				if ("thought" in s) {
 					const ls = s.thought.split("\n").filter((l) => l.trim());
-					rows.push({ l: `${capsule(`${arrow} thinking`, C.think)} ${o ? `${ls.length} lines` : oneLine(s.thought)}`, key, detail: o ? ls : undefined });
+					rows.push({ l: `${arrow} 💭 ${fg(C.think)}thinking${R}  ${DIM}${o ? `${ls.length} lines` : oneLine(s.thought)}${R}`, key, detail: o ? ls : undefined });
 				} else {
 					const ok = s.tool.id ? results.get(s.tool.id) : undefined;
 					const ms = s.tool.id ? durations.get(s.tool.id) : undefined;
-					const [mark, c] = ok === undefined ? ["…", C.run] : ok ? ["✓", C.ok] : ["✗", C.fail];
-					const label = `${arrow} ${mark} ${s.tool.name}${ms === undefined ? "" : ` ${secs(ms)}`}`;
-					rows.push({ l: `${capsule(label, c)} ${o ? "" : s.tool.args}`, key, detail: o ? s.tool.full : undefined });
+					const [mark, c] = ok === undefined ? ["⋯", C.run] : ok ? ["✓", C.ok] : ["✗", C.fail];
+					const timing = ms === undefined ? "" : ` ${fg(c)}${bar(ms, slowest, 6, "▓")} ${DIM}${secs(ms).padStart(4)}${R}`;
+					rows.push({ l: `${arrow} ${fg(c)}${mark} ${BOLD}${s.tool.name}${R}${timing}  ${o ? "" : DIM + s.tool.args + R}`, key, detail: o ? s.tool.full : undefined });
 				}
 			});
-			if (running) rows.push({ l: capsule(`… ${calls.length || thoughts ? "working" : "thinking"}`, C.run) });
-			else if (t.words) rows.push({ l: `${capsule("↳ answered", C.done)} ${t.words} word${t.words === 1 ? "" : "s"}` });
+			if (running) rows.push({ l: `  ${fg(C.run)}⋯ ${calls.length || thoughts ? "working" : "thinking"}${R}` });
+			else if (t.words) rows.push({ l: `  ${fg(C.done)}↳ answered${R}  ${DIM}${t.words} word${t.words === 1 ? "" : "s"}${R}` });
 			rows.forEach((r, ri) => {
 				const end = ri === rows.length - 1;
-				push(`${WHITE}${end ? "╰─" : "├─"}${R}${r.l}`, r.key);
+				push(` ${col}${end ? "┗━" : "┣━"}${R} ${r.l}`, r.key);
 				for (const l of r.detail ?? [])
-					for (const w of wrapTextWithAnsi(l, Math.max(4, width - 5))) push(`${WHITE}${end ? "  " : "│ "} ┃${R} ${w}`, r.key);
+					for (const w of wrapTextWithAnsi(l, Math.max(4, width - 7))) push(` ${col}${end ? " " : "┃"}${R}   ${DIM}│${R} ${w}`, r.key);
 			});
 		});
 		rowKeys = keys;
