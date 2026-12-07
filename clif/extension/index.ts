@@ -105,6 +105,16 @@ const saveConfig = (c: Config) => {
 
 const isLoopback = (url: string) => ["localhost", "127.0.0.1", "[::1]", "::1"].includes(new URL(url).hostname);
 
+// The server runs under a lifeline: a small wrapper that stops it when clif's end of the stdin pipe
+// closes, which happens on any exit, even kill -9 or a crash where no exit handler runs.
+// SIGTERM (a config switch, a normal quit) and SIGHUP (terminal closed) stop it too.
+const LIFELINE = `import signal, subprocess, sys, threading
+p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+stop = lambda *_: p.poll() is None and p.terminate()
+signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGHUP, stop)
+threading.Thread(target=lambda: (sys.stdin.read(), stop()), daemon=True).start()
+sys.exit(p.wait())`;
+
 let server: ChildProcess | undefined;
 const stopServer = () => {
 	server?.kill();
@@ -126,7 +136,10 @@ async function startServer(p: Preset, ctx: ExtensionContext): Promise<string> {
 	mkdirSync(join(HOME, "logs"), { recursive: true });
 	const log = openSync(join(HOME, "logs", `${p.id}.log`), "a");
 	const [bin, ...args] = p.cmd();
-	server = spawn(bin, args, { stdio: ["ignore", log, log], env: { ...process.env, HF_HUB_OFFLINE: "1" } });
+	server = spawn(join(VENV_BIN, "python"), ["-I", "-c", LIFELINE, bin, ...args], {
+		stdio: ["pipe", log, log],
+		env: { ...process.env, HF_HUB_OFFLINE: "1" },
+	});
 	ctx.ui.setStatus("clif", `starting ${p.label}…`);
 	for (let i = 0; i < 180; i++) {
 		if (server.exitCode !== null) break;
@@ -282,7 +295,7 @@ export default function (pi: ExtensionAPI) {
 			return {
 				render: (width: number) => {
 					const tagline = theme.fg("dim", `local MedGemma for CLIF ICU data · powered by Pi v${PI_VERSION}`);
-					const hints = theme.fg("dim", "esc interrupt · ctrl+c clear · ctrl+d exit · / commands · ! bash · /llm-run-config");
+					const hints = theme.fg("dim", "esc interrupt · ctrl+c clear · ctrl+d or /exit quit · / commands · ! bash · /llm-run-config");
 					const pet = width >= 60 ? petRender?.() : undefined;
 					const dogW = pet ? 34 : 0;
 					const big = width - dogW >= BIG_W;
@@ -307,6 +320,11 @@ export default function (pi: ExtensionAPI) {
 		} catch (e) {
 			ctx.ui.notify(`${(e as Error).message}. Use /llm-run-config.`, "warning");
 		}
+	});
+
+	pi.registerCommand("exit", {
+		description: "Quit CLIF CLI and stop the local model server",
+		handler: async (_args, ctx) => ctx.shutdown(),
 	});
 
 	pi.on("session_shutdown", (event) => {
@@ -366,8 +384,10 @@ export default function (pi: ExtensionAPI) {
 	// Both servers decode greedily when no sampler is sent, which makes MedGemma loop
 	// ("The count is 3. I will use that." x N). Send Gemma's recommended sampler.
 	// LiteRT-LM serve ignores chat_template_kwargs and reads thinking from reasoning_effort only.
-	pi.on("before_provider_request", (event) => {
+	// A server shared with another clif window stops when that window quits (or ours crashed): start one again.
+	pi.on("before_provider_request", async (event, ctx) => {
 		if (!active?.preset) return;
+		if ((!server || server.exitCode !== null) && !(await up(active.baseUrl))) await startServer(active.preset, ctx);
 		return {
 			temperature: 1.0,
 			top_p: 0.95,

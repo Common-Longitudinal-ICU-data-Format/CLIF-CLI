@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/clif-pet.svg" width="192" alt="CLIF, the CLIF CLI puppy, at a laptop with a medical cross"></p>
+
 # CLIF CLI
 
 A local-only coding agent for ICU data in the [CLIF](https://clif-consortium.github.io/website/) format.
@@ -34,6 +36,8 @@ clif
 - **Shift+Tab** (or `/thinking`) turns MedGemma's thinking on or off. It starts off, which is fastest; on is slower but reasons before answering.
 - `/nerd` opens a side panel (right quarter) that traces the agent: thinking, every tool call with result and time, HTTP requests by host, agent network attempts, and the conversation tree. Use `/tree` to jump to another branch; the panel follows it.
 - `/run [notes]` runs the CLIF project you started clif in: clone the project, `cd` into it, run `clif`, then `/run`. It checks the README names CLIF, asks for your CLIF tables folder (parquet or csv, read from the file names), scopes the tables, columns and category values the project uses and checks your tables have them (fast polars scans, counts only), then asks you about each gap with multiple-choice questions, writes the project config, then hands the agent the README's run commands and the scan results: the agent plans the run itself (you approve each command or let it run unattended), and every command is logged to `<project>/clif_run/<ts>/`. Scope and table checks are redone on every run; only the project config (tables folder, site, timezone) is reused. If a step fails, `scripts/diagnose.py` works out the cause from the log, the table checks and the environment, classes it as data/site config (fix it here), code (for the project owner) or environment, offers fixes, and writes `clif_run/<ts>/incident.md` to share with the project owner (review before sharing). A rerun shows the saved tables folder, site and timezone and asks whether to use them. `/run stop` ends the run guardrail. Full workflow: [ideas/run.md](ideas/run.md).
+- `/pet` toggles CLIF, the puppy beside the header. It reacts to the agent (types while it works, sleeps when idle, gets hungry); `/pet feed` and `/pet pat` look after it, and `/pet <red|orange|yellow|green|blue|indigo|violet>` recolors it.
+- `/exit` (or `/quit`, Ctrl+D) quits. The model server belongs to the clif window that started it and stops when that window closes, however it closes (quit, terminal closed, crash, `kill -9`). A second clif window shares the running server and starts its own if the first one quits.
 - `/skill:clif-icu` forces the CLIF skill; the model also loads it on its own for CLIF questions.
 
 ## How it stays local
@@ -50,6 +54,7 @@ Sessions are saved unencrypted in `~/.clif/agent/sessions`; use full-disk encryp
 
 ## Layout
 
+- `assets/` README images (the puppy SVG is rendered from the pixel art in `clif/extension/pet.ts`)
 - `clif/` the CLI: launcher (`bin/clif`), entry that trims Pi (`cli.mjs`), pinned dependencies (`deps/`), Pi extensions, model pull script, bundled skill
 - `install.sh` installer
 - `bench/RESULTS.md` runtime benchmarks behind the defaults
