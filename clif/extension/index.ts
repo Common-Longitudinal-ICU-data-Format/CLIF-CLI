@@ -280,6 +280,39 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event, ctx) => {
 		if (event.reason !== "startup") return;
+		// Status line: run config | git branch | tokens in/out | context used. No clock.
+		ctx.ui.setFooter((tui, theme, data) => {
+			const unsub = data.onBranchChange(() => tui.requestRender());
+			const k = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`);
+			const sep = theme.fg("dim", " │ ");
+			return {
+				dispose: unsub,
+				invalidate() {},
+				render: (width: number) => {
+					let input = 0;
+					let output = 0;
+					for (const e of ctx.sessionManager.getBranch())
+						if (e.type === "message" && e.message.role === "assistant") {
+							const u = e.message.usage; // MLX reuses its prompt cache: cached tokens are input too
+							input += u.input + u.cacheRead + u.cacheWrite;
+							output += e.message.usage.output;
+						}
+					const pct = ctx.getContextUsage()?.percent;
+					const ctxColor = pct == null || pct < 25 ? "success" : pct < 35 ? "warning" : "error";
+					const branch = data.getGitBranch();
+					const parts = [
+						...data.getExtensionStatuses().values(),
+						...(branch ? [`${theme.fg("dim", "branch:")}${branch}`] : []),
+						`${theme.fg("dim", "in:")}${k(input)} ${theme.fg("dim", "out:")}${k(output)}`,
+						`${theme.fg("dim", "ctx:")}${theme.fg(ctxColor, pct == null ? "–" : `${Math.round(pct)}%`)}`,
+					];
+					return [
+						truncateToWidth(parts.join(sep), width),
+						truncateToWidth(theme.fg("dim", "note: the conversation is auto-compacted (summarized) each time context reaches 40%"), width),
+					];
+				},
+			};
+		});
 		ctx.ui.setHeader((tui, theme) => {
 			const timer = setInterval(() => petRender && tui.requestRender(), 500); // animates the dog
 			return {
