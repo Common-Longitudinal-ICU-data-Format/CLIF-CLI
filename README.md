@@ -9,7 +9,7 @@ Built on the [Pi](https://pi.dev) agent harness, with the `clif-icu` skill bundl
 ## Install (macOS Apple Silicon, Linux)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vaishvikc/CLIF-CLI/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Common-Longitudinal-ICU-data-Format/CLIF-CLI/main/install.sh | bash
 ```
 
 Then download a model. MedGemma is gated: accept the license on Hugging Face for

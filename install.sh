@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# CLIF CLI installer: curl -fsSL https://raw.githubusercontent.com/vaishvikc/CLIF-CLI/main/install.sh | bash
+# CLIF CLI installer: curl -fsSL https://raw.githubusercontent.com/Common-Longitudinal-ICU-data-Format/CLIF-CLI/main/install.sh | bash
 set -euo pipefail
 
 MLX_LM_VERSION=0.32.2
 LITERT_VERSION=0.20.1
 CLIF_HOME="${CLIF_HOME:-$HOME/.clif}"
-CLIF_TARBALL="${CLIF_TARBALL:-https://github.com/vaishvikc/CLIF-CLI/archive/refs/heads/main.tar.gz}"
+CLIF_TARBALL="${CLIF_TARBALL:-https://github.com/Common-Longitudinal-ICU-data-Format/CLIF-CLI/archive/refs/heads/main.tar.gz}"
 BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 
 die() { echo "clif install: $*" >&2; exit 1; }
