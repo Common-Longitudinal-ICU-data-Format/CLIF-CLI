@@ -47,7 +47,6 @@ type Preset = {
 	port: number;
 	cmd: () => string[];
 	ready: () => boolean;
-	litert?: boolean;
 };
 
 const mlxDir = (size: string) => join(HOME, "models", `mlx-medgemma-2-${size}-4bit`);
@@ -55,32 +54,8 @@ const mlxDir = (size: string) => join(HOME, "models", `mlx-medgemma-2-${size}-4b
 // deliberates at length and fumbles the "<channel|>" close (repeated answers). Off = the no-think prefill applies.
 const NO_THINK = ["--chat-template-args", JSON.stringify({ enable_thinking: false })];
 
-// Frozen Mac configs. Numbers measured on a MacBook Air M4 16 GB, AC power (bench/RESULTS.md).
+// Frozen Mac configs: MLX only, so inference always runs on the Apple GPU (Metal). Numbers measured on a MacBook Air M4 16 GB, AC power (bench/RESULTS.md).
 const MAC_PRESETS: Preset[] = [
-	{
-		id: "mlx-e4b",
-		label: "MedGemma 2 E4B · MLX (fastest)",
-		expect: "~33 tok/s output, ~550 tok/s input, ~2 s per tool step, ~5 GB RAM",
-		minRamGb: 16,
-		pull: "e4b mlx",
-		model: "default_model",
-		port: 18080,
-		cmd: () => [join(VENV_BIN, "mlx_lm.server"), "--model", mlxDir("e4b"), "--host", "127.0.0.1", "--port", "18080", ...NO_THINK],
-		ready: () => existsSync(join(mlxDir("e4b"), "config.json")),
-	},
-	{
-		id: "litert-e4b",
-		label: "MedGemma 2 E4B · LiteRT-LM GPU (lightest)",
-		expect:
-			"~25 tok/s output, ~540 tok/s input, ~0.5 GB RAM; GPU ignores sampling (greedy), can repeat itself in long agent runs",
-		minRamGb: 8,
-		pull: "e4b litert",
-		model: "clif-medgemma2-e4b,gpu",
-		port: 19379,
-		cmd: () => [join(VENV_BIN, "litert-lm"), "serve", "--host", "127.0.0.1", "--port", "19379"],
-		ready: () => existsSync(join(homedir(), ".litert-lm", "models", "clif-medgemma2-e4b")),
-		litert: true,
-	},
 	{
 		id: "mlx-26b",
 		label: "MedGemma 2 26B-A4B · MLX (most capable)",
@@ -92,9 +67,19 @@ const MAC_PRESETS: Preset[] = [
 		cmd: () => [join(VENV_BIN, "mlx_lm.server"), "--model", mlxDir("26b"), "--host", "127.0.0.1", "--port", "18081", ...NO_THINK],
 		ready: () => existsSync(join(mlxDir("26b"), "config.json")),
 	},
+	{
+		id: "mlx-e4b",
+		label: "MedGemma 2 E4B · MLX (fastest)",
+		expect: "~33 tok/s output, ~550 tok/s input, ~2 s per tool step, ~5 GB RAM",
+		minRamGb: 16,
+		pull: "e4b mlx",
+		model: "default_model",
+		port: 18080,
+		cmd: () => [join(VENV_BIN, "mlx_lm.server"), "--model", mlxDir("e4b"), "--host", "127.0.0.1", "--port", "18080", ...NO_THINK],
+		ready: () => existsSync(join(mlxDir("e4b"), "config.json")),
+	},
 ];
 
-type Thinking = { chat_template_kwargs?: { enable_thinking?: boolean } };
 type Config = { preset?: string; custom?: { baseUrl: string; model: string } };
 
 const loadConfig = (): Config => (existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, "utf8")) : {});
@@ -150,7 +135,7 @@ async function startServer(p: Preset, ctx: ExtensionContext): Promise<string> {
 	throw new Error(`Local model server failed to start; see ${join(HOME, "logs", `${p.id}.log`)}`);
 }
 
-type Resolved = { preset?: Preset; baseUrl: string; model: string; label: string; litert: boolean };
+type Resolved = { preset?: Preset; baseUrl: string; model: string; label: string };
 
 function resolve(cfg: Config): Resolved | undefined {
 	const preset = IS_MAC ? MAC_PRESETS.find((p) => p.id === cfg.preset) : undefined;
@@ -160,15 +145,14 @@ function resolve(cfg: Config): Resolved | undefined {
 			baseUrl: `http://127.0.0.1:${preset.port}/v1`,
 			model: preset.model,
 			label: preset.label,
-			litert: !!preset.litert,
 		};
-	if (cfg.custom) return { ...cfg.custom, label: `${cfg.custom.model} @ ${cfg.custom.baseUrl}`, litert: false };
+	if (cfg.custom) return { ...cfg.custom, label: `${cfg.custom.model} @ ${cfg.custom.baseUrl}` };
 }
 
 function initialConfig(): Config {
 	const cfg = loadConfig();
-	if (!cfg.preset && !cfg.custom && IS_MAC) {
-		// First run: default to the fastest downloaded config.
+	if (!cfg.custom && IS_MAC && !MAC_PRESETS.some((p) => p.id === cfg.preset)) {
+		// First run, or a removed config (LiteRT): the most capable downloaded model this Mac can hold.
 		cfg.preset = MAC_PRESETS.find((p) => RAM_GB >= p.minRamGb && p.ready())?.id;
 	}
 	return cfg;
@@ -251,7 +235,7 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		options.push({
-			text: `Custom OpenAI-compatible server${cfg.custom ? ` ✓ (${cfg.custom.baseUrl})` : ""} — vLLM, SGLang, llama.cpp, LiteRT-LM, Ollama…`,
+			text: `Custom OpenAI-compatible server${cfg.custom ? ` ✓ (${cfg.custom.baseUrl})` : ""} — vLLM, SGLang, llama.cpp, Ollama…`,
 			apply: async () => {
 				const baseUrl = (await ctx.ui.input("Base URL", cfg.custom?.baseUrl ?? "http://127.0.0.1:8000/v1"))?.trim();
 				if (!baseUrl) return undefined;
@@ -278,7 +262,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.registerCommand("llm-run-config", {
-		description: "Choose how MedGemma runs locally (MLX / LiteRT-LM / custom server)",
+		description: "Choose how MedGemma runs locally (MLX / custom server)",
 		handler: async (_args, ctx) => {
 			try {
 				await chooseRunConfig(ctx);
@@ -354,7 +338,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	// MLX parses a "<channel|>"-closed rationale as reasoning only in thinking mode; otherwise (and on LiteRT)
+	// MLX parses a "<channel|>"-closed rationale as reasoning only in thinking mode; otherwise
 	// it arrives as text. Normalize to a thinking block + answer.
 	pi.on("message_end", (event) => {
 		const msg = event.message;
@@ -381,9 +365,8 @@ export default function (pi: ExtensionAPI) {
 			.replace(/<docs>[\s\S]*?<\/docs>\n*/, ""),
 	}));
 
-	// Both servers decode greedily when no sampler is sent, which makes MedGemma loop
+	// MLX decodes greedily when no sampler is sent, which makes MedGemma loop
 	// ("The count is 3. I will use that." x N). Send Gemma's recommended sampler.
-	// LiteRT-LM serve ignores chat_template_kwargs and reads thinking from reasoning_effort only.
 	// A server shared with another clif window stops when that window quits (or ours crashed): start one again.
 	pi.on("before_provider_request", async (event, ctx) => {
 		if (!active?.preset) return;
@@ -393,7 +376,6 @@ export default function (pi: ExtensionAPI) {
 			top_p: 0.95,
 			top_k: 64,
 			...(event.payload as object),
-			...(active.litert ? { reasoning_effort: (event.payload as Thinking).chat_template_kwargs?.enable_thinking ? "high" : "none" } : {}),
 		};
 	});
 }

@@ -3,7 +3,6 @@
 set -euo pipefail
 
 MLX_LM_VERSION=0.32.2
-LITERT_VERSION=0.20.1
 CLIF_HOME="${CLIF_HOME:-$HOME/.clif}"
 CLIF_TARBALL="${CLIF_TARBALL:-https://github.com/Common-Longitudinal-ICU-data-Format/CLIF-CLI/archive/refs/heads/main.tar.gz}"
 BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
@@ -46,7 +45,7 @@ rm -rf "$PI_PKG/dist/bundle" "$CLIF_HOME/lib/node_modules/.bin/pi"
 echo "Installing local inference runtimes..."
 [ -x "$CLIF_HOME/venv/bin/python" ] || uv venv -q -p 3.12 "$CLIF_HOME/venv"
 PKGS=(huggingface_hub polars pyyaml)  # polars/pyyaml: /run scripts
-[ "$OS" = Darwin ] && PKGS+=("mlx-lm==$MLX_LM_VERSION" "litert-lm==$LITERT_VERSION")
+[ "$OS" = Darwin ] && PKGS+=("mlx-lm==$MLX_LM_VERSION")
 uv pip install -q -p "$CLIF_HOME/venv" "${PKGS[@]}"
 
 mkdir -p "$BIN_DIR"
@@ -58,10 +57,9 @@ echo
 echo "Installed. Next, download a model (needs a Hugging Face token with the MedGemma license accepted):"
 if [ "$OS" = Darwin ]; then
   echo "  clif pull e4b mlx       # fastest (~4 GB)"
-  echo "  clif pull e4b litert    # lightest RAM (~5 GB)"
   [ "$RAM_GB" -ge 24 ] && echo "  clif pull 26b mlx       # most capable (~15 GB, needs 24 GB+ RAM)"
 else
-  echo "  Linux: start any OpenAI-compatible local server (vLLM, SGLang, llama.cpp, LiteRT-LM),"
+  echo "  Linux: start any OpenAI-compatible local server (vLLM, SGLang, llama.cpp),"
   echo "  then run clif and pick 'Custom' in /llm-run-config."
 fi
 echo "Then: cd your-project && clif"
