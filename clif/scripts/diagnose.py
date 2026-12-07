@@ -8,12 +8,14 @@ nothing is re-run and no patient rows are read. Classes: environment, data (site
 """
 
 import difflib
+import hashlib
 import json
 import platform
 import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 ENV = re.compile(r"ModuleNotFoundError|ImportError|No module named|command not found|No solution found|Failed to build|"
@@ -24,6 +26,25 @@ ZERO = re.compile(r"(?<![\d.,])0 (unique |distinct )?(patients|hospitali[sz]atio
                   r"|:\s*0\s*$|\b0 rows\b", re.I)
 FRAME = re.compile(r'File "([^"]+)", line (\d+)')
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# HIPAA Safe Harbor identifiers that can appear in logs, code or config. Everything written to incident.md passes through these.
+PHI = [
+    (re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]+\b"), "[EMAIL]"),
+    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[SSN]"),
+    (re.compile(r"\(?\b\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b"), "[PHONE]"),
+    # dates finer than the year (the run folder's own timestamp is not patient data)
+    (re.compile(r"(?<!clif_run/)\b(\d{4})-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[+-]\d{2}:?\d{2}|Z)?)?"), r"\1-**-**"),
+    # identifier columns given a value: hospitalization_id=123, "patient_id": "A12"
+    (re.compile(r"""(\w*(?:_id|mrn|_name)['"]?\s*[=:]\s*)['"]?(?=[\w-]*\d)[\w-]+['"]?""", re.I), r"\1[REDACTED]"),
+    # ponytail: 7+ digit numbers are treated as IDs (MRNs, encounter ids), so an unformatted count of 1,000,000+ is masked too
+    (re.compile(r"(?<![\w.])\d{7,}(?![\w.])"), "[ID]"),
+]
+TABLE_ROW = re.compile(r"[│┆]")  # rows of a printed polars/pandas frame carry patient values
+
+
+def scrub(text: str) -> str:
+    for rx, sub in PHI:
+        text = rx.sub(sub, text)
+    return text
 
 
 def years_in_config(project: Path):
@@ -144,27 +165,31 @@ def environment(project: Path, d: dict):
             "project_commit": ref[:12] or None}
 
 
-def report(d: dict, env: dict, step: str, log: Path, log_text: str):
-    tail = [ANSI.sub("", l) for l in log_text.splitlines() if l.strip()][-20:]
+def report(d: dict, env: dict, step: str, log: Path, log_text: str, attempt: int, changes: list):
+    lines = [ANSI.sub("", l) for l in log_text.splitlines() if l.strip()]
+    rows = sum(1 for l in lines if TABLE_ROW.search(l))
+    tail = [l for l in lines if not TABLE_ROW.search(l)][-20:] + ([f"[{rows} printed table rows removed]"] if rows else [])
     ev = "\n".join(f"- {e}" for e in d["evidence"]) or "- none beyond the error"
     warn = "\n".join(f"- {w}" for w in d["warnings_not_cause"]) or "- none"
     pk = ", ".join(f"{k} {v}" for k, v in env["packages"].items()) or "n/a"
-    return f"""# /run incident report
+    return f"""
+## Attempt {attempt} · @WHEN@
 
-> Review before sharing: log excerpts may contain values from your data. No patient rows are included by CLIF.
+### Changes since the previous attempt
+{chr(10).join(changes) or ("- none (first failure in this run)" if attempt == 1 else "- none recorded")}
 
-## Summary
+### Summary
 - **Class:** {d['class']}
 - **Who fixes it:** {d['owner']}
 - **Fixability:** {d['fixability']}
 - **Cause:** {d['cause']}{f"  (at `{d['where']}`)" if d['where'] else ''}
 
-## What failed
+### What failed
 - Step: `{step}`
 - Log: `{log}`
 - First count that reached zero: {d['first_zero'] or 'none'}
 
-## Evidence
+### Evidence
 {ev}
 
 Options for the site:
@@ -173,12 +198,12 @@ Options for the site:
 Warnings in the log that are not the cause:
 {warn}
 
-## Environment
+### Environment
 - Python {env['python']} · {env['platform']} · {env['uv'] or 'uv not found'}
 - Packages in project .venv: {pk}
 - Free disk: {env['free_disk_gb']} GB · project commit: {env['project_commit'] or 'unknown'}
 
-## Log tail
+### Log tail
 ```
 {chr(10).join(tail)}
 ```
@@ -191,11 +216,61 @@ def main(run_dir: str, step_log: str, project: str, step: str = ""):
     log_text = log.read_text(errors="ignore") if log.exists() else ""
     d = diagnose(log_text, proj, load("check.json"), load("scope.json"), years_in_config(proj))
     env = environment(proj, d)
-    out = rd / "incident.md"
-    # The report is meant to be shared: no absolute paths (they carry the user's name).
-    text = report(d, env, step, log, log_text).replace(str(proj) + "/", "").replace(str(Path.home()), "~")
-    out.write_text(text)
-    print(json.dumps({**d, "environment": env, "report": str(out)}, indent=1))
+    out, state_f = rd / "incident.md", rd / "incident.state.json"
+    state = json.loads(state_f.read_text()) if state_f.exists() else {"attempts": 0, "changes_seen": 0, "user_diffs": {}}
+    attempt = state["attempts"] + 1
+    changes, agent_files = changes_since(rd, proj, state)
+    text = report(d, env, step, log, log_text, attempt, changes)
+    # The report is meant to be shared: no absolute paths (they carry the user's name), no PHI.
+    text = scrub(text.replace(str(proj) + "/", "").replace(str(Path.home()), "~"))
+    text = text.replace("@WHEN@", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), 1)  # after scrub: not patient data
+    if not out.exists():
+        text = HEADER + text
+    with out.open("a") as f:
+        f.write(text)
+    state["attempts"] = attempt
+    state_f.write_text(json.dumps(state))
+    d["cause"], d["first_zero"] = scrub(d["cause"]), d["first_zero"] and scrub(d["first_zero"])
+    print(json.dumps({**d, "environment": env, "report": str(out), "attempt": attempt}, indent=1))
+
+
+HEADER = """# /run incident report
+
+> Review before sharing. CLIF removes identifiers it can recognize (IDs, MRNs, names given as values, emails, phone numbers,
+> dates finer than the year, printed table rows) and includes only aggregates from your tables. Check anyway before sending.
+
+Each failed attempt in this run is appended below, with the changes made since the attempt before it.
+"""
+
+
+def changes_since(rd: Path, proj: Path, state: dict):
+    """Changes since the last attempt: the agent's edits in clif (changes.jsonl, written by run.ts), then project files
+    that differ from the git commit and were not edited by the agent (changed by the user outside clif). Updates state."""
+    out, agent_files = [], set()
+    log = rd / "changes.jsonl"
+    entries = [json.loads(l) for l in log.read_text().splitlines() if l.strip()] if log.exists() else []
+    for e in entries:
+        agent_files.add(e["file"])
+    for e in entries[state["changes_seen"]:]:
+        out.append(f"- agent (in clif) {e['tool']} `{e['file']}`" + (f"\n  ```diff\n{e['diff']}\n  ```" if e.get("diff") else ""))
+    state["changes_seen"] = len(entries)
+    try:
+        st = subprocess.run(["git", "-C", str(proj), "status", "--porcelain"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return out, agent_files
+    for line in st.splitlines():
+        f = line[3:].strip().strip('"')
+        if f.startswith(("clif_run/", ".venv/")) or f in agent_files or f == "config/config.json":
+            continue
+        diff = subprocess.run(["git", "-C", str(proj), "diff", "-U0", "--", f], capture_output=True, text=True).stdout
+        h = hashlib.sha1((line + diff).encode()).hexdigest()
+        if state["user_diffs"].get(f) == h:
+            continue  # already reported, unchanged since
+        state["user_diffs"][f] = h
+        body = [l for l in diff.splitlines() if l[:1] in "+-" and not l.startswith(("+++", "---"))][:20]
+        out.append(f"- user (outside clif) {'added' if line.startswith('??') else 'changed'} `{f}`"
+                   + (f"\n  ```diff\n" + "\n".join(f"  {l}" for l in body) + "\n  ```" if body else ""))
+    return out, agent_files
 
 
 def demo():
@@ -214,6 +289,20 @@ def demo():
     assert near["class"] == "data" and "Fix here" in near["fixability"], near
     code = diagnose("Traceback (most recent call last):\n  File \"/proj/code/02.py\", line 9, in f\nTypeError: unsupported operand", p, {}, {}, {})
     assert code["class"] == "code" and code["where"] == "code/02.py:9", code
+    s = scrub("hospitalization_id=20012345 admitted 2105-03-04 12:30:00 MRN: A1234 x@y.org 312-555-1234 count 5 window 2104-2215")
+    assert "20012345" not in s and "2105-**-**" in s and "A1234" not in s and "[EMAIL]" in s and "[PHONE]" in s, s
+    assert "count 5" in s and "2104-2215" in s and scrub("clif_run/2026-12-07T01-18-09/02.log").endswith("01-18-09/02.log"), s
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        rd = Path(tmp)
+        log = rd / "01.log"
+        log.write_text("Traceback (most recent call last):\n  File \"/proj/code/02.py\", line 9\nTypeError: bad\n│ 20012345 ┆ 2105-03-04 │")
+        main(tmp, str(log), tmp, "python run.py")
+        (rd / "changes.jsonl").write_text(json.dumps({"tool": "edit", "file": "config/c.yaml", "diff": "  - a: 1\n  + a: 2"}) + "\n")
+        main(tmp, str(log), tmp, "python run.py")
+        r = (rd / "incident.md").read_text()
+        assert r.count("# /run incident report") == 1 and "## Attempt 1" in r and "## Attempt 2" in r, r
+        assert "agent (in clif) edit `config/c.yaml`" in r and "20012345" not in r and "1 printed table rows removed" in r, r
     print("diagnose ok")
 
 
