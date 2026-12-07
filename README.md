@@ -14,7 +14,7 @@ Built on the [Pi](https://pi.dev) agent harness, with the `clif-icu` skill bundl
 
 | Platform | Support |
 |---|---|
-| macOS, Apple Silicon | tested on a MacBook Air M4 (16 GB) with MedGemma 2 E4B (MLX and LiteRT-LM) |
+| macOS, Apple Silicon | tested on a MacBook Air M4 (16 GB) with MedGemma 2 E4B on MLX |
 | Linux | supported by the installer, **not tested yet** |
 | Windows | not supported |
 
@@ -27,16 +27,17 @@ curl -fsSL https://raw.githubusercontent.com/Common-Longitudinal-ICU-data-Format
 ```
 
 Then download a model. MedGemma is gated: accept the license on Hugging Face for
-[google/medgemma-2-E4B-it](https://huggingface.co/google/medgemma-2-E4B-it) (and the 26B / LiteRT repos if you use them).
+[google/medgemma-2-E4B-it](https://huggingface.co/google/medgemma-2-E4B-it) (and the 26B repo if you use it).
 `clif pull` asks for a token on first use.
 
 | Command | Model | Runtime | Notes (MacBook Air M4, 16 GB) |
 |---|---|---|---|
 | `clif pull e4b mlx` | MedGemma 2 E4B | MLX | fastest: ~33 tok/s, ~2 s per tool step, ~5 GB RAM |
-| `clif pull e4b litert` | MedGemma 2 E4B | LiteRT-LM GPU | lightest: ~25 tok/s, ~0.5 GB RAM |
-| `clif pull 26b mlx` | MedGemma 2 26B-A4B | MLX | most capable; needs 24 GB+ RAM |
+| `clif pull 26b mlx` | MedGemma 2 26B-A4B | MLX | most capable; needs 24 GB+ RAM; used by default when downloaded and it fits |
 
-Linux (not tested yet): start any OpenAI-compatible local server (vLLM, SGLang, llama.cpp, LiteRT-LM) and choose **Custom** in `/llm-run-config`.
+On a Mac, models always run with MLX on the Apple GPU. The context window is 128k tokens, and the conversation is compacted (summarized, keeping the most recent part) once it reaches 40% of that, so the model never works with a nearly full context. Custom servers get 32k, compacted at 40% too.
+
+Linux (not tested yet): start any OpenAI-compatible local server (vLLM, SGLang, llama.cpp) and choose **Custom** in `/llm-run-config`.
 
 ## Use
 
