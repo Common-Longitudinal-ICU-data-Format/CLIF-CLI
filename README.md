@@ -6,6 +6,8 @@ A local-only coding agent for ICU data in the [CLIF](https://clif-consortium.git
 It runs Google's MedGemma 2 on your own machine, so protected health information (PHI) never leaves it.
 Built on the [Pi](https://pi.dev) agent harness, with the `clif-icu` skill bundled.
 
+![CLIF CLI in a terminal: the puppy and banner, a chat with MedGemma 2 E4B running locally on MLX](assets/screenshot.png)
+
 ## Install (macOS Apple Silicon, Linux)
 
 ```bash
@@ -54,7 +56,7 @@ Sessions are saved unencrypted in `~/.clif/agent/sessions`; use full-disk encryp
 
 ## Layout
 
-- `assets/` README images (the puppy SVG is rendered from the pixel art in `clif/extension/pet.ts`)
+- `assets/` README images: the terminal screenshot, and the puppy SVG (rendered from the pixel art in `clif/extension/pet.ts`)
 - `clif/` the CLI: launcher (`bin/clif`), entry that trims Pi (`cli.mjs`), pinned dependencies (`deps/`), Pi extensions, model pull script, bundled skill
 - `install.sh` installer
 - `bench/RESULTS.md` runtime benchmarks behind the defaults
