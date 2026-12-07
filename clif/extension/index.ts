@@ -278,8 +278,13 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// The footer outlives sessions (/new, /resume, fork): read the current session's ctx, never the startup one,
+	// which Pi invalidates on replacement (using it throws and crashes clif).
+	let cur: ExtensionContext | undefined;
+	pi.on("session_shutdown", () => void (cur = undefined));
 	pi.on("session_start", async (event, ctx) => {
-		if (event.reason !== "startup") return;
+		cur = ctx;
+		// Pi puts its own header and footer back on /new, /resume and fork: set ours on every session start.
 		// Status line: run config | git branch | tokens in/out | context used. No clock.
 		ctx.ui.setFooter((tui, theme, data) => {
 			const unsub = data.onBranchChange(() => tui.requestRender());
@@ -291,13 +296,14 @@ export default function (pi: ExtensionAPI) {
 				render: (width: number) => {
 					let input = 0;
 					let output = 0;
-					for (const e of ctx.sessionManager.getBranch())
+					if (!cur) return [];
+					for (const e of cur.sessionManager.getBranch())
 						if (e.type === "message" && e.message.role === "assistant") {
 							const u = e.message.usage; // MLX reuses its prompt cache: cached tokens are input too
 							input += u.input + u.cacheRead + u.cacheWrite;
 							output += e.message.usage.output;
 						}
-					const pct = ctx.getContextUsage()?.percent;
+					const pct = cur.getContextUsage()?.percent;
 					const ctxColor = pct == null || pct < 25 ? "success" : pct < 35 ? "warning" : "error";
 					const branch = data.getGitBranch();
 					const parts = [
@@ -337,6 +343,12 @@ export default function (pi: ExtensionAPI) {
 				dispose: () => clearInterval(timer),
 			};
 		});
+		if (event.reason !== "startup") {
+			// /new, /resume and fork rebuild this extension: the server is still up, so only pick the config back up.
+			// Without it, requests go out with no sampler (greedy MedGemma loops) and no server restart check.
+			if (boot) (active = boot), ctx.ui.setStatus("clif", `🔒 local · ${boot.label}`);
+			return;
+		}
 		try {
 			if (!boot) throw new Error("No run config selected");
 			await activate(boot, ctx);
@@ -392,7 +404,8 @@ export default function (pi: ExtensionAPI) {
 				...(text ? [{ ...c, text }] : []),
 			];
 		});
-		// The loop cut is ours, not the user's Esc: show it as a normal finished answer.
+		// The loop cut is ours, not the user's Esc: show it as a normal finished answer. The abort drops the server's
+		// usage chunk; leave usage all-zero so Pi estimates the context (and when to compact) from the messages.
 		return { message: { ...msg, content, ...(wasCut ? { stopReason: "stop" as const, errorMessage: undefined } : {}) } };
 	});
 
