@@ -306,11 +306,23 @@ export default function (pi: ExtensionAPI) {
 					const pct = cur.getContextUsage()?.percent;
 					const ctxColor = pct == null || pct < 25 ? "success" : pct < 35 ? "warning" : "error";
 					const branch = data.getGitBranch();
+					// "🔒 local · <model> · <runtime>": green lock, accent model, muted runtime; "starting …" in yellow.
+					const status = (k: string, v: string) => {
+						if (k !== "clif") return v;
+						if (!v.startsWith("🔒")) return theme.fg("warning", v);
+						const [lock, model, ...rest] = v.split(" · ");
+						return [theme.fg("success", lock), model && theme.bold(theme.fg("accent", model)), ...rest.map((r) => theme.fg("muted", r))]
+							.filter(Boolean)
+							.join(theme.fg("dim", " · "));
+					};
+					const tpsColor = !speed ? "dim" : speed.tps >= 20 ? "success" : speed.tps >= 8 ? "warning" : "error";
+					const ttftColor = !speed ? "dim" : speed.ttft < 1.5 ? "success" : speed.ttft < 4 ? "warning" : "error";
 					const parts = [
-						...data.getExtensionStatuses().values(),
-						...(branch ? [`${theme.fg("dim", "branch:")}${branch}`] : []),
-						`${theme.fg("dim", "in:")}${k(input)} ${theme.fg("dim", "out:")}${k(output)}`,
+						...[...data.getExtensionStatuses()].map(([k, v]) => status(k, v)),
+						...(branch ? [`${theme.fg("dim", "branch:")}${theme.fg("syntaxFunction", branch)}`] : []),
+						`${theme.fg("dim", "in:")}${theme.fg("syntaxNumber", k(input))} ${theme.fg("dim", "out:")}${theme.fg("syntaxNumber", k(output))}`,
 						`${theme.fg("dim", "ctx:")}${theme.fg(ctxColor, pct == null ? "–" : `${Math.round(pct)}%`)}`,
+						`${theme.fg("dim", "tps:")}${theme.fg(tpsColor, speed ? `${Math.round(speed.tps)}` : "–")} ${theme.fg("dim", "ttft:")}${theme.fg(ttftColor, speed ? `${speed.ttft.toFixed(1)}s` : "–")}`,
 					];
 					return [
 						truncateToWidth(parts.join(sep), width),
@@ -429,5 +441,23 @@ export default function (pi: ExtensionAPI) {
 			top_k: 64,
 			...(event.payload as object),
 		};
+	});
+
+	// Last reply's speed for the status line: TTFT = request -> first token, TPS = output / decode time.
+	let reqAt = 0;
+	let firstAt = 0;
+	let speed: { tps: number; ttft: number } | undefined;
+	pi.on("before_provider_request", () => {
+		reqAt = performance.now();
+		firstAt = 0;
+	});
+	pi.on("message_update", (event) => {
+		const t = event.assistantMessageEvent.type;
+		if (!firstAt && (t === "text_delta" || t === "thinking_delta")) firstAt = performance.now();
+	});
+	pi.on("message_end", (event) => {
+		const msg = event.message;
+		if (msg.role !== "assistant" || !firstAt || !msg.usage?.output || msg.stopReason === "aborted" || msg.stopReason === "error") return;
+		speed = { tps: msg.usage.output / ((performance.now() - firstAt) / 1000), ttft: (firstAt - reqAt) / 1000 };
 	});
 }
