@@ -117,12 +117,20 @@ globalThis.fetch = (input, init) => {
 const settingsFile = join(HOME, "agent", "settings.json");
 const settings = existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile, "utf8")) : {};
 // Thinking starts off (speed); shift+tab or /thinking turns it on and Pi remembers the choice.
-// Compaction sized for the 32k local window: Pi's defaults (reserve 16k, keep 20k) keep more than the trigger
-// point, so it compacted again on every turn.
+// Compaction starts at 40% of the window (Pi compacts at window - reserveTokens), so a small model never works
+// with a near-full context. Windows match extension/index.ts: MLX presets (model id default_model) 128k,
+// custom servers 32k. keepRecentTokens stays well under the trigger, or Pi would compact again every turn.
+const COMPACT_AT = 0.4;
+const reserve = (window) => Math.round(window * (1 - COMPACT_AT));
 const wanted = {
 	quietStartup: "header",
 	defaultThinkingLevel: settings.defaultThinkingLevel ?? "off",
-	compaction: { reserveTokens: 6144, keepRecentTokens: 8000, ...settings.compaction },
+	compaction: {
+		...settings.compaction,
+		reserveTokens: reserve(32768),
+		keepRecentTokens: 6000,
+		modelOverrides: { "clif-local/default_model": { reserveTokens: reserve(131072), keepRecentTokens: 20000 } },
+	},
 };
 if (Object.entries(wanted).some(([k, v]) => JSON.stringify(settings[k]) !== JSON.stringify(v))) {
 	mkdirSync(join(HOME, "agent"), { recursive: true });

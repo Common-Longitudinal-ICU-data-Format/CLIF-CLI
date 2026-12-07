@@ -49,6 +49,11 @@ type Preset = {
 	ready: () => boolean;
 };
 
+// Context Pi may fill. MLX on Apple's GPU runs MedGemma 2's full 128k: most layers attend to a short window,
+// so the KV cache stays ~2 GB at 128k on E4B. Unknown custom servers get 32k. cli.mjs compacts at 40% of these.
+const PRESET_CONTEXT = 131072;
+const CUSTOM_CONTEXT = 32768;
+
 const mlxDir = (size: string) => join(HOME, "models", `mlx-medgemma-2-${size}-4bit`);
 // mlx_lm turns thinking on for any model with think tokens unless told otherwise; MedGemma then
 // deliberates at length and fumbles the "<channel|>" close (repeated answers). Off = the no-think prefill applies.
@@ -135,7 +140,7 @@ async function startServer(p: Preset, ctx: ExtensionContext): Promise<string> {
 	throw new Error(`Local model server failed to start; see ${join(HOME, "logs", `${p.id}.log`)}`);
 }
 
-type Resolved = { preset?: Preset; baseUrl: string; model: string; label: string };
+type Resolved = { preset?: Preset; baseUrl: string; model: string; label: string; context: number };
 
 function resolve(cfg: Config): Resolved | undefined {
 	const preset = IS_MAC ? MAC_PRESETS.find((p) => p.id === cfg.preset) : undefined;
@@ -145,8 +150,9 @@ function resolve(cfg: Config): Resolved | undefined {
 			baseUrl: `http://127.0.0.1:${preset.port}/v1`,
 			model: preset.model,
 			label: preset.label,
+			context: PRESET_CONTEXT,
 		};
-	if (cfg.custom) return { ...cfg.custom, label: `${cfg.custom.model} @ ${cfg.custom.baseUrl}` };
+	if (cfg.custom) return { ...cfg.custom, label: `${cfg.custom.model} @ ${cfg.custom.baseUrl}`, context: CUSTOM_CONTEXT };
 }
 
 function initialConfig(): Config {
@@ -180,7 +186,7 @@ export default function (pi: ExtensionAPI) {
 					thinkingLevelMap: { minimal: null, low: null, medium: null },
 					input: ["text"],
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 32768,
+					contextWindow: r.context,
 					maxTokens: 4096,
 					compat: {
 						maxTokensField: "max_completion_tokens",
