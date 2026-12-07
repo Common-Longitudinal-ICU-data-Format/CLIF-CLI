@@ -8,7 +8,19 @@ Built on the [Pi](https://pi.dev) agent harness, with the `clif-icu` skill bundl
 
 ![CLIF CLI in a terminal: the puppy and banner, a chat with MedGemma 2 E4B running locally on MLX](assets/screenshot.png)
 
-## Install (macOS Apple Silicon, Linux)
+## Status and support
+
+**Work in progress.** Commands and defaults may still change between versions.
+
+| Platform | Support |
+|---|---|
+| macOS, Apple Silicon | tested on a MacBook Air M4 (16 GB) with MedGemma 2 E4B (MLX and LiteRT-LM) |
+| Linux | supported by the installer, **not tested yet** |
+| Windows | not supported |
+
+The 26B-A4B configuration is not tested yet either. Report problems and requests in [GitHub issues](https://github.com/Common-Longitudinal-ICU-data-Format/CLIF-CLI/issues). Never paste patient data into an issue.
+
+## Install (macOS Apple Silicon; Linux untested)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Common-Longitudinal-ICU-data-Format/CLIF-CLI/main/install.sh | bash
@@ -24,8 +36,7 @@ Then download a model. MedGemma is gated: accept the license on Hugging Face for
 | `clif pull e4b litert` | MedGemma 2 E4B | LiteRT-LM GPU | lightest: ~25 tok/s, ~0.5 GB RAM |
 | `clif pull 26b mlx` | MedGemma 2 26B-A4B | MLX | most capable; needs 24 GB+ RAM |
 
-Linux: start any OpenAI-compatible local server (vLLM, SGLang, llama.cpp, LiteRT-LM) and choose **Custom** in `/llm-run-config`.
-Windows is not supported.
+Linux (not tested yet): start any OpenAI-compatible local server (vLLM, SGLang, llama.cpp, LiteRT-LM) and choose **Custom** in `/llm-run-config`.
 
 ## Use
 
