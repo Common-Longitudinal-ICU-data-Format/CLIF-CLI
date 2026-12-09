@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } 
 import { homedir, totalmem } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { Markdown, truncateToWidth } from "@earendil-works/pi-tui";
 import { repeatCut } from "./loop.ts";
 import type { PetView } from "./pet.ts";
 
@@ -211,6 +211,21 @@ function initialConfig(): Config {
 		cfg.preset = MAC_PRESETS.find((p) => RAM_GB >= p.minRamGb && p.ready())?.id;
 	}
 	return cfg;
+}
+
+// Pi draws "### Title" with its hashes still showing (only # and ## become plain bold text):
+// draw ### and deeper like ##. The flag stops a reload from wrapping the method twice.
+type Heading = { type: string; depth?: number };
+const md = Markdown.prototype as unknown as Record<string, unknown> & {
+	renderToken: (token: Heading, ...rest: unknown[]) => string[];
+};
+if (!md.clifHeadings) {
+	const renderToken = md.renderToken;
+	md.renderToken = function (this: unknown, token: Heading, ...rest: unknown[]) {
+		const flat = token.type === "heading" && (token.depth ?? 0) > 2 ? { ...token, depth: 2 } : token;
+		return renderToken.call(this, flat, ...rest);
+	};
+	md.clifHeadings = true;
 }
 
 export default function (pi: ExtensionAPI) {
