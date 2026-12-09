@@ -13,7 +13,7 @@ PY="$CLIF_HOME/venv/bin/python"
 
 if [ "${1:-}" = "pull" ]; then
   shift
-  "$CLIF_HOME/venv/bin/hf" auth whoami >/dev/null 2>&1 || {
+  [ "${1:-}" = qwen4 ] || "$CLIF_HOME/venv/bin/hf" auth whoami >/dev/null 2>&1 || {
     echo "MedGemma is gated: accept the license on huggingface.co, then paste a read token."
     "$CLIF_HOME/venv/bin/hf" auth login
   }

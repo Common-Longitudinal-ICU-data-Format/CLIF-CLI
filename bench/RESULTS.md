@@ -53,3 +53,22 @@ Reference (Google model card, MacBook Pro M5, LiteRT): GPU 1109 / 58.1, CPU 661 
 - LiteRT E4B GPU: correct but loops after answering (2,645 tokens, ~106 s). The GPU backend ignores
   temperature/top_p/top_k (identical outputs across runs); the CPU backend honors them.
 - Pi's system prompt + tool definitions: ~1,700 tokens.
+
+## Qwen4 35B-A3B on oMLX vs MedGemma 2 26B on MLX (2026-12-08)
+
+Machine: MacBook Pro M5 Pro (20-core GPU), 64 GB, AC power. Test: `bench/speed.py` (~1,085 prefill / 256 decode
+tokens, thinking off, one warm-up, median of 3, random prompt prefix so no prompt cache helps). Both servers ran
+the way clif starts them: inside `clif/sandbox/loopback-only.sb`.
+
+| Model | Runtime | Weights | Prefill tok/s | Decode tok/s | TTFT | Peak footprint |
+|---|---|---|---:|---:|---:|---:|
+| MedGemma 2 26B-A4B | mlx-lm 0.32.2 | local 4-bit convert | 2,432 | 68.5 | 0.44 s | 17.0 GB |
+| **Qwen4 35B-A3B** | oMLX 0.8.6rc1 (`8afab1c`), MTP on | `unsloth/Qwen4-35B-A3B-MLX-4bit` (35.5 GB) | **2,546** | **80.8** | **0.43 s** | 24.0 GB |
+
+- Qwen4 decode varies more run to run (78.6-85.0 tok/s) because MTP draft acceptance depends on the text.
+- First request after start: ~7 s model load + warm-up.
+- No remote code: the repo's `.py` files are not downloaded; `tokenizer.json` and `chat_template.jinja` suffice.
+- Tool calls: with a bash tool and "set up this uv project and run run_pipeline.py", Qwen4 returned structured
+  `tool_calls` (inspects the project first), not commands written as text.
+- Network: during and after the bench the server held one socket, its `127.0.0.1:18082` listener; no sandbox
+  denials in its log. On disk it keeps hourly token counts (`usage.sqlite3`) and a count-only INFO log, no prompt text.

@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, write
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { fencedCommands, sameCommand } from "./loop.ts";
 
 const HOME = process.env.CLIF_HOME ?? join(homedir(), ".clif");
 const APP = process.env.CLIF_APP ?? join(HOME, "app"); // set by bin/clif
@@ -20,7 +21,15 @@ const READ_ONLY = /^\s*(ls|cat|head|tail|wc|pwd|grep|rg|find|file|du|which|echo|
 // path-checked: the per-command approval covers them until the user switches to unattended.
 const NET = /\b(curl|wget|ncat|nc|telnet|ssh|scp|sftp|ftp|rsync|git\s+(push|clone|fetch|pull|remote)|gh|aws|gcloud|gsutil|az|http\.server|socket|requests|urllib|httpx|aiohttp|smtplib|pip3?\s+install|uv\s+(add|pip\s+install))\b|https?:\/\//i;
 
-type Scope = { project: string; tables: string; dir: string; unattended?: boolean; steps: Map<string, { cmd: string; log: string }> };
+type Scope = {
+	project: string;
+	tables: string;
+	dir: string;
+	unattended?: boolean;
+	steps: Map<string, { cmd: string; log: string }>;
+	nudges: number; // "nothing ran" nudges since the last command ran
+	declined?: boolean; // the user said "Don't run": the agent asks them, no nudge
+};
 // Each /run's deterministic phases (scan, config, table check, gaps, plan) for the nerd panel's conversation tree.
 export type RunRec = {
 	start: number;
@@ -57,7 +66,7 @@ export default function (pi: ExtensionAPI) {
 				if (rec) rec.waiting = true;
 				const pick = await ctx.ui.select(`Run in ${scope.project}?\n  ${cmd}`, ["Run", "Run this and every later command (unattended)", "Don't run"]);
 				if (rec) rec.waiting = false;
-				if (!pick || pick === "Don't run") return deny("the user declined this command. Ask what to do instead.");
+				if (!pick || pick === "Don't run") return (scope.declined = true), deny("the user declined this command. Ask what to do instead.");
 				if (pick.startsWith("Run this and")) scope.unattended = true;
 			}
 			const cd = `cd ${JSON.stringify(scope.project)}`;
@@ -66,6 +75,8 @@ export default function (pi: ExtensionAPI) {
 			// pipefail keeps its exit code, so a failure fails the tool call and gets diagnosed.
 			const log = join(scope.dir, `${String(scope.steps.size + 1).padStart(2, "0")}.log`);
 			scope.steps.set(e.toolCallId, { cmd, log });
+			scope.nudges = 0;
+			scope.declined = false;
 			input.command = `set -o pipefail && ${cd} && ( ${cmd} ) 2>&1 | tee ${JSON.stringify(log)} | tail -n 30`;
 			return;
 		}
@@ -110,6 +121,29 @@ export default function (pi: ExtensionAPI) {
 - incident report: ${d.report} (attempt ${d.attempt} appended; earlier attempts stay above it)`,
 			}],
 		};
+	});
+
+	// MedGemma sometimes writes the commands in ```bash blocks instead of calling the bash tool, then reports
+	// output it never saw ("Success: 01_….py", made-up log paths): nothing ran. A reply that ends the turn with
+	// no tool call, before any command ran or showing commands that were never run, gets told so (twice at most).
+	pi.on("agent_end", (e) => {
+		if (!scope || scope.declined || scope.nudges >= 2) return;
+		const last = e.messages.findLast((m) => m.role === "assistant");
+		// toolUse without calls is a dropped tool call: index.ts retries that one. Aborted = the user's Esc.
+		if (!last || last.role !== "assistant" || last.stopReason !== "stop" || last.content.some((c) => c.type === "toolCall")) return;
+		const ran = [...scope.steps.values()].map((s) => s.cmd);
+		const text = last.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+		const unrun = fencedCommands(text).filter((c) => !READ_ONLY.test(c) && !ran.some((r) => sameCommand(r, c)));
+		if (ran.length && !unrun.length) return;
+		scope.nudges++;
+		pi.sendMessage(
+			{
+				customType: "clif-run-nudge",
+				display: true,
+				content: `CLIF: ${ran.length ? `these commands never ran: ${unrun.join(" ; ")}` : "no command has run yet in this /run"}. Commands written in \`\`\` blocks do not run, and there is no output to report until a bash tool call returns it: do not describe results you have not seen. Call the bash tool now with the next command of your plan${unrun[0] ? ` (${unrun[0]})` : ""}, one command per call. If you cannot run anything, say why in one line.`,
+			},
+			{ triggerTurn: true },
+		);
 	});
 
 	pi.registerCommand("run", {
@@ -251,7 +285,7 @@ export default function (pi: ExtensionAPI) {
 				const nBad = checked.filter((l) => l.startsWith("✗")).length, nWarn = checked.filter((l) => l.startsWith("~")).length;
 				step(nBad ? "✗" : nWarn ? "~" : "✓", "check", `${checked.length} tables${nBad ? ` · ${nBad} ✗` : ""}${nWarn ? ` · ${nWarn} ~` : ""}`, checked);
 				doing("reviewing gaps");
-				scope = { project, tables, dir, steps: new Map() };
+				scope = { project, tables, dir, steps: new Map(), nudges: 0 };
 
 				// 5. Gaps: the user decides each one.
 				const items: string[] = [...c.blockers, ...c.warnings, ...c.category_gaps];
@@ -295,7 +329,7 @@ Timestamps tz-aware: ${c.timestamps_tz_aware.join("/") || "unknown"}${peak !== u
 
 Project: environment file ${s.env ?? "none found"}; entry points ${s.entry_points.join(", ") || "none found"}.
 README run commands:${hints.length ? "\n" + hints.map((c) => `  ${c}`).join("\n") : " none"}
-Plan the run from the README and code (a README may list alternatives, e.g. one pipeline script or its steps one by one: pick one). Usually: set up the environment, then run the pipeline. Say your plan in a short numbered list, then run one command per bash call. Commands are logged for you in ${dir}.
+Plan the run from the README and code (a README may list alternatives, e.g. one pipeline script or its steps one by one: pick one). Usually: set up the environment, then run the pipeline. Say your plan in a short numbered list (no code blocks), then call the bash tool with the first command in the same reply, one command per bash call. A command written in a \`\`\` block does not run, only a bash tool call does: report only output a tool call returned. Commands are logged for you in ${dir}.
 
 If a command fails, a "CLIF diagnosis" follows its output: class (data, code, environment), who fixes it, cause, evidence, suggested fixes and an incident report. Use it to explain the failure in 1-2 lines. For data/site config problems ask the user (question tool) which fix to apply, starting from the suggested fixes; change only what they pick, then rerun. For code problems don't patch the project: it is for the project owner. For environment problems check locally and say what is needed. End with the incident report path so the site can share it. The report is appended, never overwritten: each failure adds an attempt with the changes made since the previous one (your edits and the user's), so say which attempt it is. Never edit incident.md yourself.
 No PHI in anything meant to leave this site (incident report, messages for the project owner, issue text): no hospitalization_id, patient_id or other identifiers, MRNs, names, addresses, phone numbers, emails, dates finer than the year, ages over 89, note text or row-level values. Use aggregates only: counts, min/max years, column names, category values. Do not quote log lines that show rows or IDs.

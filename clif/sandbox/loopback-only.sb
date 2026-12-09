@@ -1,0 +1,13 @@
+; macOS sandbox for every model server clif starts (extension/index.ts): it may talk to this machine only.
+; Whatever code runs inside (the server, model files, any dependency) cannot reach another host, so
+; prompts and outputs (PHI) cannot leave by the network, even if some code tries.
+; Check: sandbox-exec -f loopback-only.sb curl -m 5 https://huggingface.co -> fails (exit 6: no DNS); by IP -> exit 7
+(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket))
+; ...except the system DNS service: a lookup would reach the DNS server, and lookup names can carry data out.
+(deny network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(deny network-inbound)
+(allow network-inbound (local ip "localhost:*"))

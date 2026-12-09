@@ -1,6 +1,6 @@
-"""Download and prepare a MedGemma 2 model for a CLIF CLI run config.
+"""Download and prepare a model for a CLIF CLI run config.
 
-usage: pull.py <e4b|26b> mlx
+usage: pull.py <e4b|26b> mlx | pull.py qwen4 omlx
 
 Every model gets the "no-think" chat template patch: MedGemma 2 deliberates at
 length before tool calls even with thinking disabled; prefilling an empty
@@ -9,6 +9,7 @@ thought channel cuts a tool step from ~60 s to ~2-7 s (see bench/RESULTS.md).
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -56,7 +57,32 @@ def pull_mlx(repo: str, out: Path) -> None:
     tpl.write_text(patch_template(tpl.read_text()))
 
 
+# Qwen4 35B-A3B: mlx-lm has no qwen4_moe yet, so it runs on oMLX, pinned to the commit audited for network use
+# (it has opt-in online features; clif runs every model server in a loopback-only sandbox anyway).
+OMLX_PIN = "8afab1c"
+QWEN4_REPO = "unsloth/Qwen4-35B-A3B-MLX-4bit"
+
+
+def pull_qwen4_omlx() -> None:
+    check_disk(40)
+    venv = HOME / "omlx"
+    if not (venv / "bin" / "omlx").exists():
+        uv = shutil.which("uv") or sys.exit("uv not found (install.sh installs it).")
+        subprocess.run([uv, "venv", "-q", str(venv), "--python", "3.12"], check=True)
+        subprocess.run([uv, "pip", "install", "-q", "--python", str(venv / "bin" / "python"),
+                        f"omlx @ git+https://github.com/jundot/omlx@{OMLX_PIN}"], check=True)
+    from huggingface_hub import snapshot_download
+
+    out = HOME / "omlx-models" / "qwen4-35b-a3b-4bit"
+    # No remote code: the repo's tokenizer/processor .py files are never downloaded, so nothing can run them;
+    # the standard tokenizer.json and chat_template.jinja are enough.
+    snapshot_download(QWEN4_REPO, local_dir=out, ignore_patterns=["*.py"])
+    print(f"Ready: {out}")
+
+
 def main() -> None:
+    if sys.argv[1:] == ["qwen4", "omlx"]:
+        return pull_qwen4_omlx()
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     size, backend = sys.argv[1], sys.argv[2]

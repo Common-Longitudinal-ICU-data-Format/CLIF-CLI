@@ -144,7 +144,7 @@ const settingsFile = join(HOME, "agent", "settings.json");
 const settings = existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile, "utf8")) : {};
 // Thinking starts off (speed); shift+tab or /thinking turns it on and Pi remembers the choice.
 // Compaction starts at 40% of the window (Pi compacts at window - reserveTokens), so a small model never works
-// with a near-full context. Windows match extension/index.ts: MLX presets (model id default_model) 128k,
+// with a near-full context. Windows match extension/index.ts: presets (MLX default_model, oMLX qwen4-35b-a3b-4bit) 128k,
 // custom servers 32k. keepRecentTokens stays well under the trigger, or Pi would compact again every turn.
 const COMPACT_AT = 0.4;
 const reserve = (window) => Math.round(window * (1 - COMPACT_AT));
@@ -155,7 +155,9 @@ const wanted = {
 		...settings.compaction,
 		reserveTokens: reserve(32768),
 		keepRecentTokens: 6000,
-		modelOverrides: { "clif-local/default_model": { reserveTokens: reserve(131072), keepRecentTokens: 20000 } },
+		modelOverrides: Object.fromEntries(
+			["default_model", "qwen4-35b-a3b-4bit"].map((id) => [`clif-local/${id}`, { reserveTokens: reserve(131072), keepRecentTokens: 20000 }]),
+		),
 	},
 };
 if (Object.entries(wanted).some(([k, v]) => JSON.stringify(settings[k]) !== JSON.stringify(v))) {

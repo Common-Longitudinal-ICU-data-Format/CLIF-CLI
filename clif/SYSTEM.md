@@ -7,3 +7,4 @@ You run fully on this machine because the data is protected health information (
   - in a project (`pyproject.toml` or `.venv`): `uv run python script.py`
   - otherwise: `uv run --no-project --with clifpy --with 'polars<2' python script.py` (add `--with <pkg>` for anything else)
 - Keep answers short. Call tools directly instead of describing a plan.
+- A command written in a ``` block does not run: call the bash tool. Report only output a tool call returned, never results you have not seen.

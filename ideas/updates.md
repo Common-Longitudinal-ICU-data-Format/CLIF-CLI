@@ -1,9 +1,8 @@
 # /updates
 
-**Status: idea, not built.**
+**Status: Archive**
 
-Lists runs requested for this site that it has not run yet.
+This file was originally used for tracking tasks. Since the structured documentation for the CLIF project framework is now complete, this file is now empty.
 
-- Asks clif-icu.com for the runs requested for the site ID from `/login`.
-- Shows how many there are and which project each one is for.
-- Compares against the runs already done on this machine.
+---
+*This document is a template for internal use. It should be updated as the CLIF system evolves.*

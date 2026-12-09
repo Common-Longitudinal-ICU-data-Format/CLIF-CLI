@@ -6,6 +6,7 @@ import { homedir, totalmem } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
+import { repeatCut } from "./loop.ts";
 import type { PetView } from "./pet.ts";
 
 const PROVIDER = "clif-local";
@@ -47,6 +48,7 @@ type Preset = {
 	port: number;
 	cmd: () => string[];
 	ready: () => boolean;
+	sampler: (thinking: boolean) => Record<string, number>; // the model maker's recommended sampling
 };
 
 // Context Pi may fill. MLX on Apple's GPU runs MedGemma 2's full 128k: most layers attend to a short window,
@@ -58,6 +60,14 @@ const mlxDir = (size: string) => join(HOME, "models", `mlx-medgemma-2-${size}-4b
 // mlx_lm turns thinking on for any model with think tokens unless told otherwise; MedGemma then
 // deliberates at length and fumbles the "<channel|>" close (repeated answers). Off = the no-think prefill applies.
 const NO_THINK = ["--chat-template-args", JSON.stringify({ enable_thinking: false })];
+// MLX decodes greedily when no sampler is sent, which makes MedGemma loop ("The count is 3. I will use that." x N).
+const GEMMA_SAMPLER = () => ({ temperature: 1.0, top_p: 0.95, top_k: 64 });
+// Qwen4 needs oMLX (mlx-lm has no qwen4_moe yet). Weights are pulled without the repo's Python files (no remote code).
+const OMLX = join(HOME, "omlx", "bin", "omlx");
+const OMLX_MODELS = join(HOME, "omlx-models");
+const QWEN4 = "qwen4-35b-a3b-4bit";
+// Every managed server runs in a macOS sandbox that allows loopback only (sandbox/loopback-only.sb).
+const SANDBOX = ["/usr/bin/sandbox-exec", "-f", join(process.env.CLIF_APP ?? join(HOME, "app"), "sandbox", "loopback-only.sb")];
 
 // Frozen Mac configs: MLX only, so inference always runs on the Apple GPU (Metal). Numbers measured on a MacBook Air M4 16 GB, AC power (bench/RESULTS.md).
 const MAC_PRESETS: Preset[] = [
@@ -71,6 +81,22 @@ const MAC_PRESETS: Preset[] = [
 		port: 18081,
 		cmd: () => [join(VENV_BIN, "mlx_lm.server"), "--model", mlxDir("26b"), "--host", "127.0.0.1", "--port", "18081", ...NO_THINK],
 		ready: () => existsSync(join(mlxDir("26b"), "config.json")),
+		sampler: GEMMA_SAMPLER,
+	},
+	{
+		id: "omlx-qwen4",
+		label: "Qwen4 35B-A3B · oMLX (general model, not medical)",
+		expect: "~81 tok/s output, ~2,500 tok/s input, 24 GB measured on M5 Pro; needs 48 GB+ (bench/RESULTS.md)",
+		minRamGb: 48,
+		pull: "qwen4 omlx",
+		model: QWEN4,
+		port: 18082,
+		// --no-cache: no prompt cache on disk (it would hold PHI); --headless: no menu bar app, no auto-update.
+		cmd: () => [OMLX, "serve", "--model-dir", OMLX_MODELS, "--host", "127.0.0.1", "--port", "18082", "--base-path", join(HOME, "omlx-data"), "--no-cache", "--headless"],
+		ready: () => existsSync(OMLX) && existsSync(join(OMLX_MODELS, QWEN4, "config.json")),
+		// Qwen's recommended sets; presence_penalty 1.5 also curbs the repeat loops in non-thinking mode.
+		sampler: (thinking) =>
+			thinking ? { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0 } : { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0, presence_penalty: 1.5 },
 	},
 	{
 		id: "mlx-e4b",
@@ -82,6 +108,7 @@ const MAC_PRESETS: Preset[] = [
 		port: 18080,
 		cmd: () => [join(VENV_BIN, "mlx_lm.server"), "--model", mlxDir("e4b"), "--host", "127.0.0.1", "--port", "18080", ...NO_THINK],
 		ready: () => existsSync(join(mlxDir("e4b"), "config.json")),
+		sampler: GEMMA_SAMPLER,
 	},
 ];
 
@@ -146,9 +173,9 @@ async function startServer(p: Preset, ctx: ExtensionContext): Promise<string> {
 	mkdirSync(join(HOME, "logs"), { recursive: true });
 	const log = openSync(join(HOME, "logs", `${p.id}.log`), "a");
 	const [bin, ...args] = p.cmd();
-	const server = spawn(join(VENV_BIN, "python"), ["-I", "-c", LIFELINE, join(RUN, String(p.port)), bin, ...args], {
+	const server = spawn(join(VENV_BIN, "python"), ["-I", "-c", LIFELINE, join(RUN, String(p.port)), ...SANDBOX, bin, ...args], {
 		stdio: ["ignore", log, log],
-		env: { ...process.env, HF_HUB_OFFLINE: "1" },
+		env: { ...process.env, HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1", HF_HUB_DISABLE_TELEMETRY: "1" },
 		detached: true,
 	});
 	server.unref();
@@ -408,15 +435,26 @@ export default function (pi: ExtensionAPI) {
 	// "<channel|>", answers, then often re-closes and re-answers forever instead of emitting <turn|>
 	// ("rationale<channel|>answer<channel|>rationale<channel|>..." until max tokens). A second "<channel|>"
 	// in the text is that loop: stop the stream there and keep rationale + first answer.
+	// MedGemma also loops without "<channel|>": the same paragraphs over and over until max tokens
+	// ("The run file is … The outputs are …" x N). Stop there too and keep the text up to the first repeat.
 	let cutLoop = false;
+	let keep: { i: number; len: number } | undefined; // after a repeat cut: text block i keeps its first len chars
 	pi.on("message_update", (event, ctx) => {
 		const msg = event.message;
 		if (cutLoop || msg.role !== "assistant" || !Array.isArray(msg.content)) return;
 		const text = msg.content.map((c) => (c.type === "text" ? c.text : "")).join("");
 		if (text.split("<channel|>").length > 2) {
 			cutLoop = true;
-			ctx.abort();
+			return ctx.abort();
 		}
+		const ev = event.assistantMessageEvent;
+		if (ev.type !== "text_delta") return;
+		const block = msg.content[ev.contentIndex];
+		const len = block?.type === "text" ? repeatCut(block.text, ev.delta.includes("\n")) : undefined;
+		if (len === undefined) return;
+		keep = { i: ev.contentIndex, len };
+		cutLoop = true;
+		ctx.abort();
 	});
 
 	// MLX parses a "<channel|>"-closed rationale as reasoning only in thinking mode; otherwise
@@ -425,9 +463,12 @@ export default function (pi: ExtensionAPI) {
 		const msg = event.message;
 		if (msg.role !== "assistant" || !Array.isArray(msg.content)) return;
 		const wasCut = cutLoop;
+		const kept = keep;
 		cutLoop = false;
+		keep = undefined;
 		dropped = msg.stopReason === "toolUse" && !msg.content.some((c) => c.type === "toolCall");
-		const content = msg.content.flatMap((c) => {
+		const content = msg.content.flatMap((c, i) => {
+			if (c.type === "text" && kept?.i === i) c = { ...c, text: c.text.slice(0, kept.len).trimEnd() };
 			if (c.type !== "text" || !c.text.includes("<channel|>")) return [c];
 			const [thought, text] = c.text.split("<channel|>").map((s) => s.trim());
 			return [
@@ -469,18 +510,12 @@ export default function (pi: ExtensionAPI) {
 			.replace(/<docs>[\s\S]*?<\/docs>\n*/, ""),
 	}));
 
-	// MLX decodes greedily when no sampler is sent, which makes MedGemma loop
-	// ("The count is 3. I will use that." x N). Send Gemma's recommended sampler.
+	// Send the model's recommended sampler (servers decode greedily without one, and greedy loops).
 	// The server is gone (`clif close`, or it crashed): start it again.
 	pi.on("before_provider_request", async (event, ctx) => {
 		if (!active?.preset) return;
 		if (!(await up(active.baseUrl))) await startServer(active.preset, ctx);
-		return {
-			temperature: 1.0,
-			top_p: 0.95,
-			top_k: 64,
-			...(event.payload as object),
-		};
+		return { ...active.preset.sampler(pi.getThinkingLevel() !== "off"), ...(event.payload as object) };
 	});
 
 	// Last reply's speed for the status line: TTFT = request -> first token, TPS = output / decode time.
