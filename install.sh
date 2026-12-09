@@ -16,14 +16,30 @@ case "$OS" in
   *) die "only macOS (Apple Silicon) and Linux are supported." ;;
 esac
 
-# Node >= 22.19 for Pi.
-if ! command -v node >/dev/null || ! node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a==22&&b>=19)?0:1)'; then
-  if [ "$OS" = Darwin ] && command -v brew >/dev/null; then brew install node; else die "install Node.js 22.19+ first."; fi
+# Node >= 22.19 for Pi (undici needs zlib.createZstdDecompress). The node that passes is saved below
+# and run by the launcher, so an older nvm/asdf default earlier on PATH can't be picked up later.
+node_ok() {
+  local v a b
+  v="$("$1" --version 2>/dev/null)" || return 1
+  v="${v#v}"; a="${v%%.*}"; v="${v#*.}"; b="${v%%.*}"
+  case "$a$b" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$a" -gt 22 ] || { [ "$a" -eq 22 ] && [ "$b" -ge 19 ]; }
+}
+NODE="$(command -v node || true)"
+if [ -z "$NODE" ] || ! node_ok "$NODE"; then
+  { [ "$OS" = Darwin ] && command -v brew >/dev/null; } \
+    || die "install Node.js 22.19+ first (found ${NODE:+$("$NODE" --version 2>/dev/null) at }${NODE:-no node on PATH})."
+  # Homebrew's node, not PATH's: in an nvm shell the old node stays first on PATH after brew install.
+  NODE="$(brew --prefix)/bin/node"
+  node_ok "$NODE" || brew install node
+  node_ok "$NODE" || die "Homebrew's node at $NODE is still older than 22.19; run 'brew upgrade node'."
 fi
+export PATH="$(dirname "$NODE"):$PATH"  # npm ci and node -e below use this node too
 command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; }
 
 # CLIF CLI sources: this checkout if run from it, else the release tarball.
 mkdir -p "$CLIF_HOME"
+printf '%s\n' "$NODE" >"$CLIF_HOME/node-path"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
 rm -rf "$CLIF_HOME/app"
 if [ -n "$SRC" ] && [ -f "$SRC/clif/bin/clif" ]; then

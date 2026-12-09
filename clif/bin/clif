@@ -37,7 +37,27 @@ done
 unset AWS_PROFILE AZURE_OPENAI_ENDPOINT GOOGLE_CLOUD_PROJECT 2>/dev/null || true
 export PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 HF_HUB_OFFLINE=1
 
-exec node "$ROOT/cli.mjs" \
+# Run the node install.sh vetted, not whichever is first on PATH: an older nvm/asdf default
+# crashes in undici before Pi starts. Installs from before node-path existed fall back to PATH.
+node_ok() {
+  local v a b
+  v="$("$1" --version 2>/dev/null)" || return 1
+  v="${v#v}"; a="${v%%.*}"; v="${v#*.}"; b="${v%%.*}"
+  case "$a$b" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$a" -gt 22 ] || { [ "$a" -eq 22 ] && [ "$b" -ge 19 ]; }
+}
+NODE=""
+[ -r "$CLIF_HOME/node-path" ] && read -r NODE <"$CLIF_HOME/node-path"
+if [ -z "$NODE" ] || ! node_ok "$NODE"; then
+  NODE="$(command -v node || true)"
+  if [ -z "$NODE" ] || ! node_ok "$NODE"; then
+    echo "clif: needs Node.js 22.19+, found ${NODE:+$("$NODE" --version 2>/dev/null) at }${NODE:-no node on PATH}." >&2
+    echo "  Switch to a newer Node ('nvm use 22', 'brew install node'), then run install.sh again." >&2
+    exit 1
+  fi
+fi
+
+exec "$NODE" "$ROOT/cli.mjs" \
   --agent-dir "$CLIF_HOME/agent" \
   --offline \
   --extension "$ROOT/extension/index.ts" \
